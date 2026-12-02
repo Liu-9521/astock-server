@@ -8,8 +8,14 @@ say() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
 say "===== 云同步开始 ====="
 
-if ! rclone lsd "alist:/夸克/" >/dev/null 2>&1; then
-  say "alist 不可达，跳过（systemctl status alist）"
+ok=0
+for i in 1 2 3; do
+  if rclone lsd "alist:/夸克/" >/dev/null 2>&1; then ok=1; break; fi
+  say "alist 第 $i 次不可达，30s 后重试"
+  sleep 30
+done
+if [ "$ok" != "1" ]; then
+  say "alist 重试 3 次仍不可达，跳过（systemctl status alist）"
   exit 1
 fi
 

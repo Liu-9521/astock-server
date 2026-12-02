@@ -593,6 +593,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(302)
                 self.send_header("Location", target)
                 self.end_headers()
+            elif u.path in ("/automation", "/feature-map"):
+                # dsa 消息自动化 / 功能地图（运行在 8010），302 跳转过去
+                host = (self.headers.get("Host") or "").split(":")[0] or "192.168.0.104"
+                target = "/automation" if u.path == "/automation" else "/feature-map"
+                self.send_response(302)
+                self.send_header("Location", f"http://{host}:8010{target}")
+                self.end_headers()
             elif u.path == "/quant":
                 host = (self.headers.get("Host") or "").split(":")[0] or "192.168.0.104"
                 self.send_response(302)

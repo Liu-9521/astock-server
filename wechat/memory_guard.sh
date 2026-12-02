@@ -10,6 +10,12 @@ say(){ echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
 [ -f "$MD" ] || { say "主文件不存在，跳过"; exit 0; }
 
+# 每日记忆快照（供 04:00 云端同步；目录需 astock 可写，否则跳过）
+MEM_SNAP=/opt/media/backup/memory
+if [ -d "$MEM_SNAP" ] && [ -w "$MEM_SNAP" ]; then
+  cp -f "$MD" "$MEM_SNAP/MEMORY-$(date +%Y%m%d).md" 2>/dev/null || true
+fi
+
 LINES=$(wc -l < "$MD")
 ALINES=$(wc -l < "$ARCH" 2>/dev/null || echo 0)
 

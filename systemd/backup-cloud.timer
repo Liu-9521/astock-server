@@ -2,7 +2,7 @@
 Description=Daily cloud backup sync at 04:00
 
 [Timer]
-OnCalendar=*-*-* 04:00:00
+OnCalendar=*-*-* 04:40:00
 Persistent=true
 
 [Install]
