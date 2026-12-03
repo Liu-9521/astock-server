@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""期货 K 线增量落库：把 30 分钟与日线写入 SQLite，供长期回测使用。
+"""期货 K 线增量落库：把 30 分钟、60 分钟与日线写入 SQLite，供长期回测使用。
 
 数据库：/home/astock/.dsh/dsh_wechat/futures/kline.db
 表 bars(symbol, period, dt, o, h, l, c)，主键 (symbol, period, dt) 天然去重。
 crontab：交易时段每 30 分钟抓一次。
+注意：新浪分钟接口每次只返回最近 1023 根，60 分钟靠每天增量累积出长期历史；
+      60 分钟策略的回测由此从"现拉 8.5 个月"逐步变成"库里全历史"。
 """
 import sqlite3
 import sys
@@ -29,7 +31,7 @@ PRODUCTS = {
     "RM": ("菜粕", 10, 1),
     "V": ("PVC", 5, 1),
 }
-PERIODS = ("30", "day")
+PERIODS = ("30", "60", "day")
 
 
 def ensure_products():
@@ -83,11 +85,13 @@ def main():
                 print(f"[{code} {period}] 失败: {e}", file=sys.stderr)
 
     total = con.execute("SELECT COUNT(*) FROM bars").fetchone()[0]
-    span = con.execute(
-        "SELECT MIN(dt), MAX(dt) FROM bars WHERE period='30'").fetchone()
     print(f"{fs.now_str() if hasattr(fs, 'now_str') else ''}"
-          f"成功 {ok} 项 / 失败 {fail} 项，写入 {wrote} 根，库中共 {total} 根"
-          f"（30分钟区间 {span[0]} ~ {span[1]}）")
+          f"成功 {ok} 项 / 失败 {fail} 项，写入 {wrote} 根，库中共 {total} 根")
+    for p in PERIODS:
+        sp = con.execute(
+            "SELECT MIN(dt), MAX(dt), COUNT(*) FROM bars WHERE period=?",
+            (p,)).fetchone()
+        print(f"  {p:<4}: {sp[2]:>6} 根  {sp[0]} ~ {sp[1]}")
     con.close()
 
 

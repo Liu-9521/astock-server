@@ -422,7 +422,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "db.html not built"}, 404)
             elif u.path == "/api/db/tables":
                 try:
-                    self._json(self.api_db_tables())
+                    self._json(self.api_db_tables((q.get("db") or ["astock"])[0]))
                 except Exception as e:
                     self._json({"error": str(e)}, 500)
             elif u.path == "/api/db/query":
@@ -1345,16 +1345,24 @@ class Handler(BaseHTTPRequestHandler):
             raise RuntimeError("K线图为空")
         self._send(png, "image/png")
 
-    DB_PATH = "/opt/astock/astock.db"
+    # 数据库控制台可切换的库（白名单，避免传入任意路径）
+    DB_MAP = {
+        "astock": "/opt/astock/astock.db",
+        "kline": "/home/astock/.dsh/dsh_wechat/futures/kline.db",
+    }
+    DB_PATH = DB_MAP["astock"]
 
-    def _db(self):
+    def _db(self, key=None):
         import sqlite3
-        con = sqlite3.connect(self.DB_PATH, timeout=15)
+        path = self.DB_MAP.get(str(key or "astock"), self.DB_MAP["astock"])
+        con = sqlite3.connect(path, timeout=15)
         con.row_factory = sqlite3.Row
         return con
 
-    def api_db_tables(self):
-        con = self._db()
+    def api_db_tables(self, db=None):
+        key = str(db or "astock")
+        path = self.DB_MAP.get(key, self.DB_MAP["astock"])
+        con = self._db(key)
         try:
             rows = con.execute(
                 "select name, sql from sqlite_master where type in ('table','view') "
@@ -1366,7 +1374,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     cnt = -1
                 out.append({"name": r["name"], "rows": cnt, "sql": (r["sql"] or "")[:200]})
-            return {"ok": True, "tables": out, "db": self.DB_PATH}
+            return {"ok": True, "tables": out, "db": path, "dbs": list(self.DB_MAP)}
         finally:
             con.close()
 
@@ -1379,7 +1387,7 @@ class Handler(BaseHTTPRequestHandler):
         for bad in ("attach ", "detach ", "pragma "):
             if low.startswith(bad):
                 return {"ok": False, "error": f"禁止执行 {bad.strip()}"}
-        con = self._db()
+        con = self._db(str((body or {}).get("db") or "astock"))
         try:
             import time as _t
             t0 = _t.time()
