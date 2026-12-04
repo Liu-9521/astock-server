@@ -93,6 +93,10 @@ h1{font-size:20px;margin:0 0 4px}.sub{color:var(--dim);font-size:12px;margin-bot
     <div class="t">🥇 金银实时</div>
     <div class="d">伦敦金/银、沪金/银主连，算盈亏</div>
   </a>
+  <a class="card" href="https://stock.lkyastock.top/" target="_blank" rel="noopener">
+    <div class="t">🎯 选股 · 监控</div>
+    <div class="d">全市场 MA20 &gt; MA60 &gt; MA185 扫描，每日自动维护监控池</div>
+  </a>
 </div>
 </body></html>"""
 

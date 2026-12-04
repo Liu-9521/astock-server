@@ -24,3 +24,4 @@
 0 9 * * * /bin/bash /home/astock/.dsh/dsh_wechat/memory_guard.sh
 * * * * * /bin/bash /home/astock/probe/temp_mon.sh >/dev/null 2>&1
 * * * * * /bin/date >> /home/astock/probe/cron_test2.log 2>&1
+40 15 * * 1-5 cd /home/astock/.dsh/dsh_wechat/quant && /opt/astock/venv/bin/python stock_screener.py >> screener_run.log 2>&1 && /opt/astock/venv/bin/python sync_watchlist.py >> screener_sync.log 2>&1 && /opt/astock/venv/bin/python screener_push.py >> screener_push.log 2>&1

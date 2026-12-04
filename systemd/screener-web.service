@@ -1,0 +1,16 @@
+[Unit]
+Description=Stock Screener Web (MA20/60/185)
+After=network.target
+
+[Service]
+Type=simple
+User=astock
+Group=astock
+WorkingDirectory=/home/astock/.dsh/dsh_wechat/quant
+ExecStart=/opt/astock/venv/bin/python screener_web.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

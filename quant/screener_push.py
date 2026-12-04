@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""选股结果推送：企业微信 + 个人微信"""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import requests
+
+BASE = Path(__file__).resolve().parent
+RESULT = BASE / "screener_result.json"
+WECOM = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<WECOM_YOUR_KEY>"
+SEND = "/home/astock/.dsh/profiles/headless/node_modules/.bin/dsh-wechat-send"
+URL = "http://192.168.0.104:8083/"
+TOP_N = 6
+
+
+def grade_of(s):
+    if s >= 100:
+        return "强买点"
+    if s >= 85:
+        return "较好"
+    if s >= 70:
+        return "观察"
+    return "趋势在"
+
+
+def build():
+    if not RESULT.exists():
+        return None
+    d = json.loads(RESULT.read_text(encoding="utf-8"))
+    top = d.get("top", [])[:TOP_N]
+    if not top:
+        return None
+
+    lines = [
+        f"**📊 选股 {d['date']}**",
+        f"扫描 {d['scanned']} 只 · 多头排列（MA20>MA60>MA185）**{d['qualified']}** 只",
+        "",
+    ]
+    for r in top:
+        g = grade_of(r["score"])
+        lines.append(
+            f"> {r['name']}（{r['code']}）**{r['score']}分** · {g}\n"
+            f"> 现价 {r['close']:.2f} · 距MA20 {r['dist_ma20']:+.1f}% · RSI {r['rsi']}"
+        )
+    lines.append("")
+    lines.append(f"[查看全部]({URL})")
+
+    md = "\n".join(lines)
+    plain = (f"📊 选股 {d['date']}　扫描{d['scanned']}只，多头{d['qualified']}只\n"
+             + "\n".join(f"{r['name']} {r['code']} {r['close']:.2f} {r['score']}分 {grade_of(r['score'])}"
+                         for r in top)
+             + f"\n{URL}")
+    return md, plain
+
+
+def push(md, plain):
+    try:
+        requests.post(WECOM, json={"msgtype": "markdown", "markdown": {"content": md}}, timeout=20)
+    except Exception as e:
+        print("企业微信失败:", e)
+    try:
+        r = subprocess.run([SEND, plain], timeout=40, capture_output=True, text=True,
+                           env={"HOME": "/home/astock", "DSH_HOME": "/home/astock/.dsh"})
+        print(f"个人微信 exit={r.returncode} {r.stdout.strip()[:80]}")
+    except Exception as e:
+        print("个人微信失败:", e)
+
+
+if __name__ == "__main__":
+    r = build()
+    if r:
+        push(*r)
+        print("已推送")
+    else:
+        print("无结果可推送")
