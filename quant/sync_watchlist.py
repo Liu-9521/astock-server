@@ -83,11 +83,8 @@ def main() -> None:
         for r in removed:
             print("    -", r)
 
-    # 让 astock-monitor / astock-web 重新读配置
-    import subprocess
-    for svc in ("astock-monitor", "astock-web"):
-        subprocess.run(["sudo", "-n", "systemctl", "restart", svc],
-                       capture_output=True, text=True)
+    # 不重启服务：astock-monitor 每轮轮询检测 config.json 变更后热重载（日志「检测到 config.json 变更，已重新加载」），
+    # astock-web 每次请求都读 config.json；重启会清空 daily_done_day，15:05 之后重启会重复推送收盘日报。
 
 
 if __name__ == "__main__":
