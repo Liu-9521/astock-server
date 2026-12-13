@@ -420,16 +420,37 @@ def signal(rows, price, strat, params) -> int:
 
 
 # ---------------- 交易时段 ----------------
-def in_session(now=None) -> bool:
+def in_session(now=None, contract=None) -> bool:
+    """是否在交易时段。
+
+    日盘 09:00-11:30 / 13:30-15:00（所有品种一致）；
+    夜盘按品种自己的 night 配置（当前玉米/豆粕/螺纹钢/菜粕/PVC 都是 21:00-23:00）。
+    以前这里统一写成「>=21:00 或 <=02:30」，导致 23:00 收盘后仍被当成交易中，
+    半夜会凭空开仓（2026-12-14 00:00 PVC 网格就这么开了一手空单）。
+    """
     now = now or time.localtime()
     if now.tm_wday >= 5:
         return False
     hm = now.tm_hour * 60 + now.tm_min
+    # 日盘
     if (9 * 60 <= hm <= 11 * 60 + 30) or (13 * 60 + 30 <= hm <= 15 * 60):
         return True
-    if hm >= 21 * 60 or hm <= 2 * 60 + 30:
-        return True
-    return False
+    # 夜盘：优先用品种配置，未指定品种时按当前全部品种的 21:00-23:00
+    night = None
+    if contract and contract in FUTURES:
+        night = FUTURES[contract].get("night")
+    if not night:
+        night = ("21:00", "23:00")
+    try:
+        a, b = str(night[0]), str(night[1])
+        ah, am = int(a.split(":")[0]), int(a.split(":")[1])
+        bh, bm = int(b.split(":")[0]), int(b.split(":")[1])
+    except Exception:
+        return False
+    start, end = ah * 60 + am, bh * 60 + bm
+    if start <= end:
+        return start <= hm <= end
+    return hm >= start or hm <= end
 
 
 # ---------------- 账户 ----------------
@@ -704,6 +725,8 @@ def auto_trade(d: dict) -> None:
     strat_map = d.get("strategy") or {}
     for contract, cfg in strat_map.items():
         if contract not in FUTURES:
+            continue
+        if not in_session(contract=contract):
             continue
         q = quote_for(contract)
         if not q.get("price"):

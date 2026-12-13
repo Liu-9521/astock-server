@@ -104,15 +104,15 @@ footer{text-align:center;padding:20px 16px;color:#5b6675;font-size:11px}
 
 <script>
 let DATA = [], FILTER = 'all', MON = [];
-const gradeOf = s => s >= 100 ? ['强买点','s1'] : s >= 85 ? ['较好','s2'] : s >= 70 ? ['观察','s3'] : ['趋势在','s3'];
+const gradeOf = s => s >= 118 ? ['强买点','s1'] : s >= 100 ? ['较好','s2'] : s >= 82 ? ['观察','s3'] : ['趋势在','s3'];
 const cls = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
 const pct = v => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
 
 function renderS(){
   const list = document.getElementById('list');
   const rows = DATA.filter(r => FILTER === 'all' ? true :
-    FILTER === 'strong' ? r.score >= 100 : FILTER === 'good' ? (r.score >= 85 && r.score < 100) :
-    (r.score >= 70 && r.score < 85));
+    FILTER === 'strong' ? r.score >= 118 : FILTER === 'good' ? (r.score >= 100 && r.score < 118) :
+    (r.score >= 82 && r.score < 100));
   if(!rows.length){ list.innerHTML = '<div class="empty">没有符合条件的股票</div>'; return; }
   list.innerHTML = rows.map(r => {
     const [g, c] = gradeOf(r.score);
@@ -120,6 +120,7 @@ function renderS(){
     return `<div class="row">
       <div class="left">
         <div class="name">${r.name}<small>${r.code}</small></div>
+        <div class="sub" style="color:var(--gold)">${r.sector || '未分类'}${r.product ? ' · ' + r.product : ''}</div>
         <div class="sub">现价 <b>${r.close.toFixed(2)}</b> · MA20 ${r.ma20.toFixed(2)}
           · 距MA20 <span class="${cls(r.dist_ma20)}">${r.dist_ma20>0?'+':''}${r.dist_ma20.toFixed(1)}%</span>
           · RSI ${r.rsi ?? '-'}</div>
@@ -152,8 +153,11 @@ function renderM(){
 function loadS(){
   fetch('api/result').then(r => r.json()).then(d => {
     DATA = d.top || [];
+    const sec = (d.sector_top || []).slice(0, 6)
+      .map(x => `${x.sector}×${x.count}`).join('  ');
     document.getElementById('meta').innerHTML =
-      `<b>${d.date}</b> · 扫描 <b>${d.scanned}</b> 只 · 多头排列 <b>${d.qualified}</b> 只 · ${d.ts.slice(11,16)} 更新`;
+      `<b>${d.date}</b> · 扫描 <b>${d.scanned}</b> 只 · 多头排列 <b>${d.qualified}</b> 只 · ${d.ts.slice(11,16)} 更新`
+      + (sec ? `<br><span style="color:var(--gold)">🔥 板块集中：${sec}</span>` : '');
     renderS();
   }).catch(e => document.getElementById('meta').textContent = '加载失败：' + e);
 }

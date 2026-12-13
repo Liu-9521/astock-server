@@ -41,6 +41,13 @@ MAX_POS = 10          # 最多同时持仓数量（超过不再开新仓）
 POS_AMOUNT = 4000.0    # 单只固定买入金额（元），设 0 则按比例
 HIST_DAYS = 160
 
+# ---- 中线模式（mode="mid"）：跟选股池，持有到 MA20 跌破 MA60 或硬止损 ----
+MID_SL = 8.0           # 硬止损（%），跌破买入价这么多就走，不管均线
+MID_MAX_POS = 5        # 最多同时持有几只（每只约 1/5 仓位）
+MID_BUY_START = "09:35"  # 买入窗口开始（开盘后 5 分钟，避开竞价）
+MID_BUY_END = "10:00"    # 买入窗口结束
+MID_MIN_HOLD_DAYS = 1     # 最少持有交易日（T+1 自然满足）
+
 _lock = threading.Lock()
 _hist_cache: dict[str, tuple[float, list]] = {}
 HIST_TTL = 3600
@@ -482,9 +489,11 @@ def default_live() -> dict:
         "logs": [],
         "equity": [],
         "enabled": True,
+        "mode": "mid",          # "mid"=中线跟选股池；"short"=原短线策略
         "market_filter": True,
         "last_tick": None,
         "last_error": "",
+        "mid_day": {},          # 当天已操作过的标的：{"code": "2026-12-15"}
     }
 
 
@@ -580,6 +589,118 @@ def manual_close(code: str) -> dict:
         return {"ok": True, "code": code, "price": round(px, 3), "qty": qty, "pnl": pnl}
 
 
+# ---------------------------------------------------------------- 中线策略
+def _mid_pool() -> list:
+    """读 config.json 里「选股池」分组的标的（写入顺序即分数降序）。"""
+    try:
+        cfg = json.loads(STATE_CFG.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    return [x for x in (cfg.get("watchlist") or [])
+            if x.get("group") == "选股池" and x.get("code")]
+
+
+def _ma_at(closes: list, n: int):
+    if len(closes) < n:
+        return None
+    return sum(closes[-n:]) / float(n)
+
+
+def _tick_mid(d: dict, prices: dict, mkt: dict, sell_fn) -> None:
+    """中线：持有一篮子选股池标的。
+
+    卖出：① 硬止损 -MID_SL%  ② 掉出选股池  ③ MA20 跌破 MA60
+    买入：每个交易日 09:35-10:00 把空仓位按池内顺序补满（最多 MID_MAX_POS 只）
+    """
+    pool = _mid_pool()
+    pool_codes = {x["code"] for x in pool}
+    today = datetime.now().strftime("%Y-%m-%d")
+    hhmm = datetime.now().strftime("%H:%M")
+    day_log = d.setdefault("mid_day", {})
+    for k in [k for k, v in day_log.items() if v != today]:
+        day_log.pop(k, None)
+
+    # ---------- 卖出 ----------
+    for code in list(d["positions"].keys()):
+        pos = d["positions"].get(code)
+        info = prices.get(code)
+        if not pos or not info or not info.get("price"):
+            continue
+        if pos.get("buy_date") == today:
+            continue                       # T+1
+        chg = info["price"] / pos["cost"] - 1.0
+        if chg <= -MID_SL / 100.0:
+            day_log[code] = today
+            sell_fn(code, {}, f"止损 {MID_SL:.0f}%")
+            _log(d, f"中线止损：{pos.get('name')}({code}) {chg*100:+.2f}%")
+            continue
+        if code not in pool_codes:
+            day_log[code] = today
+            sell_fn(code, {}, "掉出选股池")
+            _log(d, f"中线卖出：{code} 已不在选股池")
+            continue
+        closes = hist_closes(code)
+        ma20, ma60 = _ma_at(closes, 20), _ma_at(closes, 60)
+        if ma20 is not None and ma60 is not None and ma20 < ma60:
+            day_log[code] = today
+            sell_fn(code, {}, "MA20 跌破 MA60")
+            _log(d, f"中线卖出：{code} MA20 {ma20:.3f} < MA60 {ma60:.3f}")
+
+    # ---------- 买入 ----------
+    if not (MID_BUY_START <= hhmm <= MID_BUY_END):
+        return
+    slots = MID_MAX_POS - len(d["positions"])
+    if slots <= 0:
+        return
+    if mkt.get("weak") and d.get("market_filter", True):
+        _log(d, "中线：大盘偏弱，今日不开新仓")
+        return
+    eq = _equity(d, prices)
+    per = eq / float(MID_MAX_POS)
+    held = set(d["positions"].keys())
+    for item in pool:
+        if slots <= 0:
+            break
+        code = item["code"]
+        if code in held or day_log.get(code) == today:
+            continue
+        info = prices.get(code)
+        px = (info or {}).get("price")
+        if not px:
+            continue
+        budget = min(d["cash"], per)
+        qty = math.floor(budget / (px * (1 + FEE)) / 100) * 100
+        if qty < 100:
+            continue
+        amt = qty * px
+        d["cash"] -= amt + amt * FEE
+        d["positions"][code] = {
+            "name": info.get("name") or item.get("name") or code,
+            "qty": qty, "cost": round(px, 3), "last_price": px,
+            "tp": 0.0, "sl": MID_SL,
+            "buy_date": today, "strategy": "mid",
+        }
+        d["trades"].insert(0, {
+            "t": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "code": code, "name": info.get("name"), "side": "买入",
+            "price": round(px, 3), "qty": int(qty),
+            "amount": round(amt, 2), "pnl": None, "reason": "中线建仓",
+        })
+        _log(d, f"中线买入 {info.get('name')}({code}) {qty}股 @ {px:.3f}"
+                f"（约 {per:,.0f} 元/仓）")
+        try:
+            notify_buy(info.get("name") or code, code, qty, px)
+        except Exception:
+            pass
+        try:
+            _log_trade("quant", code, info.get("name") or code, "buy",
+                       round(px, 3), int(qty), reason="mid")
+        except Exception:
+            pass
+        held.add(code)
+        slots -= 1
+
+
 def tick(force: bool = False) -> dict:
     """一轮：取行情 → 更新持仓市值 → 执行策略。"""
     with _lock:
@@ -588,6 +709,8 @@ def tick(force: bool = False) -> dict:
             return d
 
         codes = [s["code"] for s in d["stocks"]] + list(d["positions"].keys())
+        if d.get("mode") == "mid":
+            codes += [x["code"] for x in _mid_pool()]   # 中线要取池内全部标的的价
         codes = list(dict.fromkeys(codes))
         prices = fetch_quotes(codes) if codes else {}
 
@@ -645,6 +768,14 @@ def tick(force: bool = False) -> dict:
             except Exception:
                 pass
 
+
+        # 中线模式：走独立的跟池逻辑，成功后跳过下面的短线策略
+        if can_trade and d.get("mode") == "mid":
+            try:
+                _tick_mid(d, prices, mkt, _sell)
+            except Exception as e:
+                _log(d, f"中线策略异常：{type(e).__name__}: {e}")
+            can_trade = False
 
         if can_trade:
             # 大盘暴跌保护：上证跌超 2%，全部清仓离场

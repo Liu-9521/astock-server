@@ -4,13 +4,14 @@
 
 第一步：拉全部 A 股日线（新浪），本地 SQLite 缓存
 第二步：筛选 MA20 > MA60 > MA185（多头排列）
-第三步：对合格股票打分，判断当前是否适合买入
+第三步：对合格股票打分（技术面 + 板块共振 + 连续入选 + 量能确认）
 第四步：输出 screener_result.json，供网页与推送使用
 
 用法：
   python3 stock_screener.py            # 增量更新 + 选股
   python3 stock_screener.py --full     # 全量重拉（首次或修数据）
   python3 stock_screener.py --top 40   # 输出前 40 只
+  python3 stock_screener.py --no-meta  # 跳过行业/主营抓取（调试用）
 """
 from __future__ import annotations
 
@@ -18,16 +19,20 @@ import json
 import sqlite3
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
 import requests
 
+from fetch_meta import ensure_meta
+
 BASE = Path(__file__).resolve().parent
 DB = BASE / "screener.db"
 OUT = BASE / "screener_result.json"
 LOG = BASE / "screener.log"
+HIST = BASE / "screener_history.json"
 
 H = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -42,6 +47,13 @@ KLINE_URL = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
 WORKERS = 6
 FULL_DAYS = 260
 INC_DAYS = 12
+
+# ── 加分规则（技术分之外） ──
+SECTOR_MIN = 3        # 同板块至少几只算「板块共振」
+STREAK_MIN = 3        # 连续在榜几天算「趋势确认」
+VOL_CONFIRM = 1.5     # 当日量 / 20 日均量 超过这个倍数算「量能确认」
+
+HIST_KEEP_DAYS = 60
 
 
 def log(msg: str) -> None:
@@ -98,16 +110,9 @@ def save_klines(con, code: str, arr) -> int:
     return len(rows)
 
 
-def last_date(con, code: str) -> str | None:
-    cur = con.execute("SELECT MAX(date) FROM kline WHERE code=?", (code,))
-    r = cur.fetchone()
-    return r[0] if r else None
-
-
 # ────────────────────────── 抓取 ──────────────────────────
 
 def fetch_stock_list() -> list[tuple[str, str, str]]:
-    """返回 [(code, name, symbol)]，翻页拉全 A 股"""
     rows = []
     for page in range(1, 90):
         ok = False
@@ -178,7 +183,6 @@ def evaluate(code, name, rows):
     closes = [r[4] for r in rows]
     vols = [r[5] for r in rows]
     highs = [r[2] for r in rows]
-    lows = [r[3] for r in rows]
 
     m20, m60, m185 = ma(closes, 20), ma(closes, 60), ma(closes, 185)
     if not (m20 and m60 and m185):
@@ -193,14 +197,14 @@ def evaluate(code, name, rows):
     score = 0
     tags = []
 
-    # ① 距离 MA20（越贴近支撑越好）
+    # ① 距离 MA20
     d20 = (last - m20) / m20 * 100
     if -3 <= d20 <= 1.5:
         score += 32
         tags.append("贴MA20")
     elif 1.5 < d20 <= 5:
         score += 20
-        tags.append("略高于MA20")
+        tags.append("略高MA20")
     elif 5 < d20 <= 10:
         score += 8
         tags.append("偏离MA20")
@@ -209,7 +213,7 @@ def evaluate(code, name, rows):
         tags.append("远离MA20")
     elif -6 < d20 < -3:
         score += 12
-        tags.append("回踩MA20下方")
+        tags.append("回踩MA20")
     else:
         score -= 15
         tags.append("跌破MA20")
@@ -230,23 +234,26 @@ def evaluate(code, name, rows):
     if rs is not None:
         if 38 <= rs <= 55:
             score += 20
-            tags.append(f"RSI{rs:.0f}温和")
+            tags.append(f"RSI{rs:.0f}")
         elif 30 <= rs < 38:
             score += 12
-            tags.append(f"RSI{rs:.0f}偏低")
         elif 55 < rs <= 68:
             score += 6
         elif rs > 72:
             score -= 10
-            tags.append(f"RSI{rs:.0f}过热")
+            tags.append(f"RSI{rs:.0f}热")
         elif rs < 30:
             score -= 5
             tags.append(f"RSI{rs:.0f}超卖")
 
-    # ④ 量能：缩量回调最好
+    # ④ 量能：5日均量/20日均量（缩量回调好）
     v5 = sum(vols[-5:]) / 5
     v20 = sum(vols[-20:]) / 20
     vr = v5 / v20 if v20 else 1
+
+    # ⑤ 当日量 / 20日均量（量能确认）
+    vol_day = vols[-1] / v20 if v20 else 1
+
     if vr < 0.8:
         score += 15
         tags.append("缩量")
@@ -256,7 +263,7 @@ def evaluate(code, name, rows):
         score += 5 if chg5 > 0 else -8
         tags.append("放量")
 
-    # ⑤ 短期形态
+    # ⑥ 短期形态
     if chg5 > 0 and last > m20:
         score += 8
         tags.append("5日上涨")
@@ -264,7 +271,7 @@ def evaluate(code, name, rows):
         score -= 6
         tags.append("5日急跌")
 
-    # ⑥ 回撤位置（距 60 日高点）
+    # ⑦ 回撤位置
     h60 = max(highs[-60:])
     dd = (last / h60 - 1) * 100 if h60 else 0
     if -18 <= dd <= -3:
@@ -272,16 +279,15 @@ def evaluate(code, name, rows):
         tags.append("健康回调")
     elif dd > -3:
         score += 3
-        tags.append("接近新高")
     elif dd < -25:
         score -= 8
         tags.append("深度回撤")
 
-    # ⑦ 位置：是否在 MA185 附近（长线支撑）
+    # ⑧ 长线支撑
     d185 = (last - m185) / m185 * 100
     if d185 < 5:
         score += 8
-        tags.append("贴近长线支撑")
+        tags.append("近长线支撑")
 
     return {
         "code": code,
@@ -295,22 +301,58 @@ def evaluate(code, name, rows):
         "dist_ma185": round(d185, 2),
         "rsi": rs,
         "vol_ratio": round(vr, 2),
+        "vol_day": round(vol_day, 2),
         "chg5": round(chg5, 2),
         "chg20": round(chg20, 2),
         "drawdown60": round(dd, 2),
         "score": int(score),
+        "base_score": int(score),
         "tags": tags,
     }
 
 
 def grade(score):
-    if score >= 100:
+    if score >= 118:
         return "强买点"
-    if score >= 85:
+    if score >= 100:
         return "较好"
-    if score >= 70:
+    if score >= 82:
         return "观察"
     return "趋势在"
+
+
+# ────────────────────────── 历史（连续入选） ──────────────────────────
+
+def load_hist() -> dict:
+    try:
+        d = json.loads(HIST.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def streak_of(hist: dict, code: str, today: str) -> int:
+    """不含今天的连续在榜天数"""
+    dates = sorted([d for d in hist if d < today], reverse=True)
+    n = 0
+    for d in dates:
+        if code in hist.get(d, []):
+            n += 1
+        else:
+            break
+    return n
+
+
+def save_hist(hist: dict, today: str, codes: list) -> None:
+    hist[today] = sorted(codes)
+    keys = sorted(hist.keys())
+    if len(keys) > HIST_KEEP_DAYS:
+        for k in keys[:-HIST_KEEP_DAYS]:
+            hist.pop(k, None)
+    try:
+        HIST.write_text(json.dumps(hist, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        log(f"  写历史失败: {e}")
 
 
 # ────────────────────────── 主流程 ──────────────────────────
@@ -318,6 +360,7 @@ def grade(score):
 def main():
     args = sys.argv[1:]
     full = "--full" in args
+    no_meta = "--no-meta" in args
     topn = 120
     if "--top" in args:
         i = args.index("--top")
@@ -329,7 +372,6 @@ def main():
 
     log("拉取股票列表…")
     stocks = fetch_stock_list()
-    # 去重
     seen = {}
     for c, n, s in stocks:
         seen[c] = (c, n, s)
@@ -337,28 +379,21 @@ def main():
     log(f"  共 {len(stocks)} 只")
     save_stocks(con, stocks)
 
-    # 过滤：ST、退市、北交所（可选）
     pool = [(c, n, s) for c, n, s in stocks if "ST" not in n.upper() and "退" not in n]
     log(f"  排除 ST/退市后 {len(pool)} 只")
 
     log("更新日线数据…")
     done = fail = 0
     t0 = time.time()
-    lock_rows = []
 
-    # 主线程先取最后日期：sqlite 连接不能跨线程使用
     last_map = dict(con.execute("SELECT code, MAX(date) FROM kline GROUP BY code").fetchall())
     log(f"  已有历史数据的股票 {len(last_map)} 只")
 
     def work(item):
         code, name, sym = item
         ld = last_map.get(code)
-        if full or not ld:
-            n = FULL_DAYS
-        else:
-            n = INC_DAYS
-        arr = fetch_kline(sym, n)
-        return code, arr
+        n = FULL_DAYS if (full or not ld) else INC_DAYS
+        return code, fetch_kline(sym, n)
 
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futs = {ex.submit(work, it): it for it in pool}
@@ -376,49 +411,118 @@ def main():
                 save_klines(con, code, arr)
                 done += 1
             if i % 500 == 0:
-                el = time.time() - t0
-                log(f"  {i}/{len(pool)}  成功 {done} 失败 {fail}  已用 {el/60:.1f} 分")
+                log(f"  {i}/{len(pool)}  成功 {done} 失败 {fail}  已用 {(time.time()-t0)/60:.1f} 分")
 
     log(f"  日线更新完成：成功 {done}，失败 {fail}，耗时 {(time.time()-t0)/60:.1f} 分")
 
     log("计算指标并筛选…")
     results = []
     for code, name, sym in pool:
-        cur = con.execute(
-            "SELECT date,open,high,low,close,volume FROM kline WHERE code=? ORDER BY date", (code,))
-        rows = cur.fetchall()
+        rows = con.execute(
+            "SELECT date,open,high,low,close,volume FROM kline WHERE code=? ORDER BY date", (code,)
+        ).fetchall()
         ev = evaluate(code, name, rows)
         if ev:
             results.append(ev)
 
-    results.sort(key=lambda x: -x["score"])
+    log(f"  多头排列 {len(results)} 只")
+
+    # ── 抓行业 / 主营业务 ──
+    meta = {}
+    if not no_meta and results:
+        codes = [r["code"] for r in results]
+        try:
+            meta = ensure_meta(con, codes, workers=WORKERS, log=log)
+        except Exception as e:
+            log(f"  抓行业失败（继续）: {type(e).__name__}: {e}")
+
+    # ── 板块共振 ──
+    sector_cnt = Counter()
+    for r in results:
+        m = meta.get(r["code"]) or {}
+        r["sector"] = m.get("industry") or ""
+        r["product"] = m.get("product") or ""
+        if r["sector"]:
+            sector_cnt[r["sector"]] += 1
+
+    # ── 连续入选 ──
+    today = datetime.now().strftime("%Y-%m-%d")
+    hist = load_hist()
+
+    for r in results:
+        bonus = 0
+        extra = []
+
+        c = sector_cnt.get(r["sector"], 0) if r["sector"] else 0
+        r["sector_count"] = c
+        # 板块共振：数量越多越说明是板块行情，但过多代表拥挤，递减给分
+        if 3 <= c <= 5:
+            bonus += 8
+            extra.append(f"板块共振×{c}")
+        elif 6 <= c <= 10:
+            bonus += 5
+            extra.append(f"板块共振×{c}")
+        elif c > 10:
+            bonus += 2
+            extra.append(f"板块拥挤×{c}")
+
+        st = streak_of(hist, r["code"], today) + 1
+        r["streak"] = st
+        if st >= STREAK_MIN:
+            bonus += 8
+            extra.append(f"连续{st}天")
+        elif st == 2:
+            bonus += 4
+            extra.append("连续2天")
+
+        if r["vol_day"] >= VOL_CONFIRM:
+            bonus += 8
+            extra.append(f"量能×{r['vol_day']:.1f}")
+
+        r["bonus"] = bonus
+        r["score"] = r["base_score"] + bonus
+        r["tags"] = extra + r["tags"]
+        r["grade"] = grade(r["score"])
+
+    results.sort(key=lambda x: (-x["score"], -x["base_score"], x["code"]))
     qualified = len(results)
     top = results[:topn]
 
+    # 板块统计（只看合格池）
+    sector_top = [{"sector": s, "count": c} for s, c in sector_cnt.most_common(8)]
+
     out = {
-        "date": datetime.now().strftime("%Y-%m-%d"),
+        "date": today,
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "scanned": len(pool),
         "qualified": qualified,
+        "sector_top": sector_top,
         "top": top,
-        "all": results,          # 全部合格标的，供监控联动使用
+        "all": results,
     }
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    save_hist(hist, today, [r["code"] for r in results])
 
-    log(f"  多头排列（MA20>MA60>MA185）合计 {qualified} 只")
     log(f"  已写入 {OUT}")
     log(f"总耗时 {(time.time()-t_start)/60:.1f} 分钟")
 
-    print("\n" + "=" * 72)
-    print(f"  选股结果  {out['date']}   扫描 {len(pool)} 只，多头排列 {qualified} 只")
-    print("=" * 72)
-    print(f"{'代码':<8}{'名称':<10}{'现价':>8}{'MA20':>8}{'距MA20':>8}{'RSI':>6}{'分':>5}  标签")
-    print("-" * 72)
+    # ── 控制台摘要 ──
+    print("\n" + "=" * 96)
+    print(f"  选股结果  {today}   扫描 {len(pool)} 只，多头排列 {qualified} 只")
+    print("=" * 96)
+    if sector_top:
+        print("  板块分布: " + "  ".join(f"{x['sector']}×{x['count']}" for x in sector_top[:8]))
+        print("-" * 96)
+    print(f"{'代码':<8}{'名称':<9}{'板块':<11}{'现价':>8}{'距MA20':>8}{'量能':>6}{'分':>5}{'基础':>5}{'加':>4}  标签")
+    print("-" * 96)
     for r in top[:40]:
         nm = r["name"][:8]
-        print(f"{r['code']:<8}{nm:<10}{r['close']:>8.2f}{r['ma20']:>8.2f}"
-              f"{r['dist_ma20']:>7.1f}%{str(r['rsi'] or '-'):>6}{r['score']:>5}  {'/'.join(r['tags'][:3])}")
-    print("=" * 72)
+        sec = (r.get("sector") or "-")[:10]
+        print(f"{r['code']:<8}{nm:<9}{sec:<11}{r['close']:>8.2f}"
+              f"{r['dist_ma20']:>7.1f}%{r['vol_day']:>6.2f}{r['score']:>5}"
+              f"{r['base_score']:>5}{r['bonus']:>4}  {'/'.join(r['tags'][:3])}")
+    print("=" * 96)
+    con.close()
 
 
 if __name__ == "__main__":

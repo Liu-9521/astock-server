@@ -18,11 +18,11 @@ TOP_N = 6
 
 
 def grade_of(s):
-    if s >= 100:
+    if s >= 118:
         return "强买点"
-    if s >= 85:
+    if s >= 100:
         return "较好"
-    if s >= 70:
+    if s >= 82:
         return "观察"
     return "趋势在"
 
@@ -38,12 +38,18 @@ def build():
     lines = [
         f"**📊 选股 {d['date']}**",
         f"扫描 {d['scanned']} 只 · 多头排列（MA20>MA60>MA185）**{d['qualified']}** 只",
-        "",
     ]
+    sec = (d.get("sector_top") or [])[:5]
+    if sec:
+        lines.append("板块集中：" + "  ".join(f"{x['sector']}×{x['count']}" for x in sec))
+    lines.append("")
     for r in top:
         g = grade_of(r["score"])
+        sector = r.get("sector") or "未分类"
+        product = r.get("product") or ""
         lines.append(
-            f"> {r['name']}（{r['code']}）**{r['score']}分** · {g}\n"
+            f"> **{r['name']}**（{r['code']}）**{r['score']}分** · {g}\n"
+            f"> {sector}{'：' + product if product else ''}\n"
             f"> 现价 {r['close']:.2f} · 距MA20 {r['dist_ma20']:+.1f}% · RSI {r['rsi']}"
         )
     lines.append("")
@@ -51,7 +57,8 @@ def build():
 
     md = "\n".join(lines)
     plain = (f"📊 选股 {d['date']}　扫描{d['scanned']}只，多头{d['qualified']}只\n"
-             + "\n".join(f"{r['name']} {r['code']} {r['close']:.2f} {r['score']}分 {grade_of(r['score'])}"
+             + ("板块：" + " ".join(f"{x['sector']}×{x['count']}" for x in sec) + "\n" if sec else "")
+             + "\n".join(f"{r['name']} {r['code']} [{r.get('sector') or '-'}] {r['close']:.2f} {r['score']}分"
                          for r in top)
              + f"\n{URL}")
     return md, plain

@@ -640,6 +640,11 @@ class Handler(BaseHTTPRequestHandler):
             out["can_write"] = writer
             out["session"] = live_engine.in_session()
             out["session_text"] = live_engine.session_label()
+            if (d.get("mode") or "short") == "mid":
+                try:
+                    out["pool"] = live_engine._mid_pool()
+                except Exception:
+                    out["pool"] = []
             return self._json(out)
 
         if u.path == "/api/live/kline":

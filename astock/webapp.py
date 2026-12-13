@@ -755,10 +755,21 @@ class Handler(BaseHTTPRequestHandler):
     def api_meta(self):
         cfg = _cfg()
         trading, label = mon.market_status(cfg)
+        # 分组：先取 gui.groups 里预先声明的，再补上 watchlist 里实际出现的
+        # （否则「选股池」这类联动写入的分组不会出现在页面上）
+        groups = []
+        for g in (cfg.get("gui", {}) or {}).get("groups") or ["自选池"]:
+            g = str(g).strip()
+            if g and g not in groups:
+                groups.append(g)
+        for item in cfg.get("watchlist", []) or []:
+            g = str(item.get("group") or "").strip()
+            if g and g not in groups:
+                groups.append(g)
         return {
             "trading": trading,
             "status": label,
-            "groups": cfg.get("gui", {}).get("groups") or ["自选池"],
+            "groups": groups,
             "interval": int(cfg.get("poll_interval") or 15),
             "watchlist": cfg.get("watchlist", []),
             "source": cfg.get("source", "auto"),
