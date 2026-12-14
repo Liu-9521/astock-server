@@ -83,7 +83,7 @@ FUTURES = {
 }
 
 MAIN = {}          # 品种 -> (ts, 主力合约代码)，例如 "C" -> (ts, "C2701")
-MAIN_TTL = 1800    # 主力合约缓存 30 分钟
+MAIN_TTL = 600     # 主力合约缓存 10 分钟（便于及时检测换月）
 
 STRATEGIES = {
     "ma": {"label": "双均线", "params": {"fast": 5, "slow": 20}},
@@ -277,9 +277,7 @@ def main_name(contract: str) -> str:
     return MAIN_NAME.get(contract) or f["name"]
 
 
-def fetch_quotes() -> dict:
-    codes = ",".join("nf_" + pick_main(k) for k in FUTURES)
-    raw = _get(QUOTE_URL.format(codes=codes))
+def _parse_quote_lines(raw: str) -> dict:
     out = {}
     for line in raw.splitlines():
         if '="' not in line:
@@ -313,12 +311,26 @@ def fetch_quotes() -> dict:
     return out
 
 
-def fetch_kline(contract: str, period: str = "day", n: int = 160) -> list:
-    f = FUTURES[contract]
+def quote_symbol(sym: str) -> dict:
+    """拉某个具体合约（如 V2705 / V2709）的实时行情，换月平旧仓时用。"""
+    if not sym:
+        return {}
+    sym = str(sym).replace("nf_", "")
+    raw = _get(QUOTE_URL.format(codes="nf_" + sym))
+    return _parse_quote_lines(raw).get("nf_" + sym, {})
+
+
+def fetch_quotes() -> dict:
+    codes = ",".join("nf_" + pick_main(k) for k in FUTURES)
+    raw = _get(QUOTE_URL.format(codes=codes))
+    return _parse_quote_lines(raw)
+
+
+def _fetch_kline_raw(sym: str, period: str = "day", n: int = 160) -> list:
     if period in ("5", "15", "30", "60"):
-        url = KLINE_MIN_URL.format(sym=f["sym"], period=period)
+        url = KLINE_MIN_URL.format(sym=sym, period=period)
     else:
-        url = KLINE_URL.format(sym=f["sym"])
+        url = KLINE_URL.format(sym=sym)
     req = urllib.request.Request(url, headers=HEADERS)
     raw = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="replace")
     m = re.search(r"\((\[.*\])\)", raw, re.S)
@@ -337,8 +349,19 @@ def fetch_kline(contract: str, period: str = "day", n: int = 160) -> list:
     return rows
 
 
+def fetch_kline(contract: str, period: str = "day", n: int = 160) -> list:
+    if contract not in FUTURES:
+        return []
+    # K 线也要用主力合约代码（pick_main），和实时行情 quote_for 保持一致。
+    # 用 f["sym"]（如 V0 连续）会拿连续合约的历史，却用主力合约的实时价，
+    # 前端再用实时价覆盖最后一根，画出 4884->5072 的假大阳线。
+    sym = pick_main(contract)
+    return _fetch_kline_raw(sym, period, n)
+
+
 def get_kline(contract: str, period: str = "day") -> list:
-    key = f"{contract}:{period}"
+    sym = pick_main(contract)
+    key = f"{contract}:{period}:{sym}"
     now = time.time()
     hit = KLINE.get(key)
     if hit and now - hit[0] < KLINE_TTL:
@@ -485,6 +508,7 @@ def account_view(d: dict) -> dict:
             "id": pid, "contract": p["contract"],
             "label": f.get("label") or f["name"],
             "main": pick_main(p["contract"]),
+            "symbol": p.get("symbol") or pick_main(p["contract"]),
             "period": _st.get("period", "day"),
             "name": q.get("name") or main_name(p["contract"]),
             "side": "多" if p["side"] == "long" else "空",
@@ -626,7 +650,7 @@ SEND = "/home/astock/.dsh/profiles/headless/node_modules/.bin/dsh-wechat-send"
 def notify_futures(action: str, name: str, contract: str,
                    side: str, qty: int, price: float, pnl: float = None) -> None:
     """期货开/平仓双通道通知（企业微信 + 个人微信，个人微信窗口外静默）。"""
-    emoji = "🟢" if action == "开仓" else "🔵"
+    emoji = "🟢" if action == "开仓" else ("🔄" if action == "换月" else "🔵")
     md = f"**{emoji} {action} {name}（{contract}）**\n{side} {qty} 手 @ {price:.2f}"
     if pnl is not None:
         md += f"\n盈亏 **{pnl:+,.0f} 元**"
@@ -666,7 +690,7 @@ def open_position(d: dict, contract: str, side: str, qty: int, reason: str = "")
         return {"error": f"保证金不足（需要 {need:,.0f}，可用 {view['available']:,.0f}）"}
     pid = f"p{int(time.time() * 1000)}"
     d["positions"][pid] = {
-        "contract": contract, "side": side, "qty": qty,
+        "contract": contract, "symbol": pick_main(contract), "side": side, "qty": qty,
         "open_price": price, "opened": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     nm = f.get("label") or q.get("name") or main_name(contract)
@@ -685,34 +709,152 @@ def close_position(d: dict, pid: str, reason: str = "") -> dict:
     if not p:
         return {"error": "找不到持仓"}
     f = FUTURES[p["contract"]]
-    q = quote_for(p["contract"])
+    sym = p.get("symbol") or pick_main(p["contract"])
+    q = STATE["quotes"].get("nf_" + sym) or {}
+    if not q:
+        try:
+            q = quote_symbol(sym)
+        except Exception:
+            q = {}
+    if not q:
+        q = quote_for(p["contract"])
     price = q.get("price") or p["open_price"]
     pnl = (price - p["open_price"]) * f["mult"] * p["qty"] * (1 if p["side"] == "long" else -1)
     d["account"]["realized"] = float(d["account"]["realized"]) + pnl
     nm = f.get("label") or q.get("name") or main_name(p["contract"])
     d["trades"].insert(0, {
         "t": time.strftime("%Y-%m-%d %H:%M:%S"), "contract": p["contract"],
-        "name": nm, "side": "多" if p["side"] == "long" else "空",
+        "symbol": sym, "name": nm, "side": "多" if p["side"] == "long" else "空",
         "qty": p["qty"], "open_price": p["open_price"], "close_price": price,
-        "pnl": round(pnl, 2),
+        "pnl": round(pnl, 2), "reason": reason,
     })
     d["trades"] = d["trades"][:200]
     d["positions"].pop(pid, None)
     log(d, f"平仓 {nm} {p['qty']} 手 @ {price}，盈亏 {pnl:+,.0f}{reason}")
     try:
-        notify_futures("平仓", nm, pick_main(p["contract"]),
+        notify_futures("平仓", nm, sym,
                        "多" if p["side"] == "long" else "空",
                        p["qty"], price, pnl)
     except Exception:
         pass
     try:
         log_trade("futures", p["contract"], nm,
-                  "sell" if p.get("side") == "多" else "buy",
+                  "sell" if p.get("side") == "long" else "buy",
                   price, p["qty"], pnl=pnl, reason=reason)
     except Exception:
         pass
     save_data(d)
     return {"ok": True, "pnl": round(pnl, 2)}
+
+
+def _archive_kline(old_sym: str, period: str = "day") -> None:
+    """换月时把旧合约 K 线快照存到 kline_history.json，保留旧合约历史。"""
+    hp = BASE / "kline_history.json"
+    try:
+        hist = json.loads(hp.read_text(encoding="utf-8")) if hp.exists() else {}
+    except Exception:
+        hist = {}
+    periods = ["day"]
+    if period and period not in periods:
+        periods.append(period)
+    changed = False
+    for per in periods:
+        key = f"{old_sym}:{per}"
+        if key in hist:
+            continue
+        try:
+            rows = _fetch_kline_raw(old_sym, per, 200)
+        except Exception:
+            rows = []
+        if rows:
+            hist[key] = rows
+            changed = True
+    if changed:
+        try:
+            hp.write_text(json.dumps(hist, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+
+def roll_positions(d: dict) -> None:
+    """主力合约变更时自动移仓：平旧主力合约、开新主力合约，记录旧合约内容。"""
+    for pid, p in list((d.get("positions") or {}).items()):
+        contract = p.get("contract")
+        if contract not in FUTURES:
+            continue
+        if not in_session(contract=contract):
+            continue
+        new_sym = pick_main(contract)
+        old_sym = p.get("symbol") or ""
+        if not old_sym:
+            # 老仓位没有记录合约：先补上当前主力，不触发移仓
+            if new_sym:
+                p["symbol"] = new_sym
+                save_data(d)
+            continue
+        if old_sym == new_sym:
+            continue
+        f = FUTURES[contract]
+        try:
+            oq = STATE["quotes"].get("nf_" + old_sym) or quote_symbol(old_sym)
+        except Exception:
+            oq = {}
+        try:
+            nq = STATE["quotes"].get("nf_" + new_sym) or quote_symbol(new_sym)
+        except Exception:
+            nq = {}
+        old_price = float(oq.get("price") or 0)
+        new_price = float(nq.get("price") or 0)
+        if old_price <= 0 or new_price <= 0:
+            continue
+        qty = int(p["qty"])
+        side = p["side"]
+        pnl = (old_price - p["open_price"]) * f["mult"] * qty * (1 if side == "long" else -1)
+        d["account"]["realized"] = float(d["account"]["realized"]) + pnl
+        nm = f.get("label") or f.get("name")
+        now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+        side_cn = "多" if side == "long" else "空"
+        d["trades"].insert(0, {
+            "t": now_s, "contract": contract, "symbol": old_sym, "name": nm,
+            "side": side_cn, "qty": qty, "open_price": p["open_price"],
+            "close_price": old_price, "pnl": round(pnl, 2),
+            "reason": f"主力换月 {old_sym}->{new_sym} 平旧仓",
+        })
+        d["trades"] = d["trades"][:200]
+        new_pid = f"p{int(time.time() * 1000)}"
+        d["positions"].pop(pid, None)
+        new_pos = {
+            "contract": contract, "symbol": new_sym, "side": side, "qty": qty,
+            "open_price": new_price, "opened": now_s,
+        }
+        for k in ("bars_at_open", "last_bar", "last_bar_d", "open_bar_d", "best"):
+            if k in p:
+                new_pos[k] = p[k]
+        if p.get("flip_ref"):
+            new_pos["flip_ref"] = float(p["flip_ref"]) * new_price / old_price
+        elif (d.get("strategy", {}).get(contract) or {}).get("flip"):
+            new_pos["flip_ref"] = new_price
+        d["positions"][new_pid] = new_pos
+        roll = {
+            "t": now_s, "contract": contract, "name": nm,
+            "old_symbol": old_sym, "new_symbol": new_sym,
+            "side": side_cn, "qty": qty,
+            "old_open_price": p["open_price"], "old_close_price": old_price,
+            "new_open_price": new_price, "pnl": round(pnl, 2),
+            "reason": "主力合约变更",
+        }
+        d.setdefault("rolls", []).insert(0, roll)
+        d["rolls"] = d["rolls"][:200]
+        log(d, f"换月移仓 {nm} {old_sym} -> {new_sym}，{side_cn} {qty} 手：旧仓 @{old_price} 平，新仓 @{new_price} 开，盈亏 {pnl:+,.0f}")
+        try:
+            _archive_kline(old_sym, (d.get("strategy", {}).get(contract) or {}).get("period", "day"))
+        except Exception:
+            pass
+        try:
+            notify_futures("换月", nm, f"{old_sym}->{new_sym}", side_cn, qty, new_price, pnl)
+        except Exception:
+            pass
+        save_data(d)
 
 
 def auto_trade(d: dict) -> None:
@@ -722,6 +864,10 @@ def auto_trade(d: dict) -> None:
     _today = datetime.date.today()
     if _today.weekday() >= 5 or _today.isoformat() in HOLIDAYS:
         return  # 周末 / 法定节假日不开工（in_session 只看星期，不看节假日）
+    try:
+        roll_positions(d)
+    except Exception:
+        pass
     strat_map = d.get("strategy") or {}
     for contract, cfg in strat_map.items():
         if contract not in FUTURES:
@@ -1269,7 +1415,7 @@ function renderPos(list) {
   if (!list.length) { $('#posBox').innerHTML = '<div class="hint" style="padding:10px">无持仓</div>'; return; }
   $('#posBox').innerHTML = `<table><thead><tr><th>策略</th><th>方向</th><th>手数</th><th>开仓价</th><th>现价</th><th>浮动盈亏</th><th>保证金</th><th>操作</th></tr></thead><tbody>${
     list.map(p => `<tr class="${p.star?'starrow':''}">
-      <td><b>${p.star?'<span style="color:#f5c518;margin-right:4px">★</span>':''}${p.label||p.name}</b><span class="hint"> · ${p.main||''}@${fmt(p.open_price,2)}</span></td><td class="${p.side==='多'?'up':'down'}">${p.side}</td><td>${p.qty}</td>
+      <td><b>${p.star?'<span style="color:#f5c518;margin-right:4px">★</span>':''}${p.label||p.name}</b><span class="hint"> · ${p.symbol||p.main||''}@${fmt(p.open_price,2)}</span></td><td class="${p.side==='多'?'up':'down'}">${p.side}</td><td>${p.qty}</td>
       <td>${fmt(p.open_price,2)}</td><td>${fmt(p.price,2)}</td>
       <td class="${sign(p.pnl)}">${fmt(p.pnl,0)}</td><td>${fmt(p.margin,0)}</td>
       <td><button class="ghost" data-close="${p.id}">平仓</button></td></tr>`).join('')
@@ -1538,6 +1684,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({
                 "account": account_view(d), "quotes": quotes_view(),
                 "trades": d.get("trades", []), "logs": d.get("logs", []),
+                "rolls": d.get("rolls", []),
             })
         if u.path == "/api/kline":
             contract = (q.get("contract") or ["AU"])[0]
