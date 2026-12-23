@@ -76,9 +76,9 @@ FUTURES = {
     # 过滤40 + 4%/2% 实盘口径 160 笔 +30483 回撤 -13688
     "V": {"sym": "V0", "prefix": "V", "name": "PVC", "label": "PVC·日线",
           "mult": 5, "tick": 1, "margin": 0.08, "night": ("21:00", "23:00")},
-    # PVC·60分钟反向网格：持仓浮亏达 flip% 就平仓并反向开仓，不用止盈止损。
-    # 回测（2026-03~11，8 个月 1023 根）：反手 0.5% → 124 笔 +10359 回撤 -1710 胜29.8%
-    "V_FLIP": {"sym": "V0", "prefix": "V", "name": "PVC", "label": "PVC·网格",
+    # PVC·60分钟均线：2026-12-23 从反向网格改为纯 3/15 均线（用户要求）。
+    # 回测 V2705 扣 4元/手/边 + 1跳滑点后 +2199，对比原网格 -8492 / 双策略 -364。
+    "V_FLIP": {"sym": "V0", "prefix": "V", "name": "PVC", "label": "PVC·60分均线",
                "mult": 5, "tick": 1, "margin": 0.08, "night": ("21:00", "23:00")},
 }
 
@@ -137,13 +137,12 @@ def default_data() -> dict:
             # PVC·日线：4/15 + MA40 过滤 + 4%/2%；17 年 4246 根实盘口径 160 笔 +30483
             "V": {"name": "ma", "params": {"fast": 4, "slow": 15}, "period": "day",
                   "enabled": True, "stop_win": 4.0, "stop_loss": 2.0, "filter": 40},
-            # PVC·60分钟反向网格：MA3/15 只决定首次方向，之后浮亏 0.5% 立即反手。
-            # 8 个月回测 124 笔 +10359/-1710，9 个月全正、最大连亏 -723。
-            # 必须关掉止盈止损和过滤，否则会抢在网格反手之前平仓。
+            # PVC·60分钟均线：2026-12-23 从反向网格改为纯 3/15 均线（用户要求）。
+            # 回测 V2705 扣 4元/手/边 + 1跳滑点后 +2199，对比原网格 -8492 / 双策略 -364。
             "V_FLIP": {"name": "ma", "params": {"fast": 3, "slow": 15}, "period": "60",
                        "enabled": True, "stop_win": 0.0, "stop_loss": 0.0,
                        "filter": 0, "min_hold": 0, "trail": 0.0, "breakeven": 0.0,
-                       "flip": 0.5, "holiday": 2},
+                       "flip": 0.0, "holiday": 2},
         },
         # 重点标记：卡片置顶 + 高亮，方便一眼看到主做的品种
         "starred": ["C_DAY", "C_60", "V"],
@@ -918,7 +917,8 @@ def auto_trade(d: dict) -> None:
         halt = False
         hv = cfg.get("holiday")
         if hv is None:
-            hv = 2 if cfg.get("period") != "day" else False
+            # 只针对真正长假（跨 4 天以上），普通周末不再强平
+            hv = True if cfg.get("period") != "day" else False
         if hv not in (False, None):
             thr = 3 if hv is True else int(hv)
             cut = "14:50" if cfg.get("period") == "day" else "14:30"
