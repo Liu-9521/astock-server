@@ -42,15 +42,20 @@ def build():
     sec = (d.get("sector_top") or [])[:5]
     if sec:
         lines.append("板块集中：" + "  ".join(f"{x['sector']}×{x['count']}" for x in sec))
+    lu = (d.get("limitup_top") or [])[:6]
+    if lu:
+        lines.append(f"今日涨停 {d.get('limitup_count', 0)} 只：" +
+                     "  ".join(f"{x['sector']}×{x['count']}" for x in lu))
     lines.append("")
     for r in top:
         g = grade_of(r["score"])
         sector = r.get("sector") or "未分类"
         product = r.get("product") or ""
+        m60 = r.get("m60_trend") or "-"
         lines.append(
             f"> **{r['name']}**（{r['code']}）**{r['score']}分** · {g}\n"
             f"> {sector}{'：' + product if product else ''}\n"
-            f"> 现价 {r['close']:.2f} · 距MA20 {r['dist_ma20']:+.1f}% · RSI {r['rsi']}"
+            f"> 现价 {r['close']:.2f} · 距MA20 {r['dist_ma20']:+.1f}% · RSI {r['rsi']} · 60分 {m60}"
         )
     lines.append("")
     lines.append(f"[查看全部]({URL})")
@@ -58,7 +63,8 @@ def build():
     md = "\n".join(lines)
     plain = (f"📊 选股 {d['date']}　扫描{d['scanned']}只，多头{d['qualified']}只\n"
              + ("板块：" + " ".join(f"{x['sector']}×{x['count']}" for x in sec) + "\n" if sec else "")
-             + "\n".join(f"{r['name']} {r['code']} [{r.get('sector') or '-'}] {r['close']:.2f} {r['score']}分"
+             + ("涨停：" + " ".join(f"{x['sector']}×{x['count']}" for x in lu) + "\n" if lu else "")
+             + "\n".join(f"{r['name']} {r['code']} [{r.get('sector') or '-'}] {r['close']:.2f} {r['score']}分 60分{r.get('m60_trend') or '-'}"
                          for r in top)
              + f"\n{URL}")
     return md, plain

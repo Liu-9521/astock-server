@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from limitup import get_limit_up
+
 BASE = Path(__file__).resolve().parent
 RESULT = BASE / "screener_result.json"
 CONFIG = Path("/opt/astock/config.json")
@@ -71,6 +73,12 @@ padding:12px 14px;margin-bottom:8px;display:flex;align-items:center;gap:12px}
 footer{text-align:center;padding:20px 16px;color:#5b6675;font-size:11px}
 .hint{font-size:11px;color:#66707d;padding:0 16px 10px}
 .hide{display:none}
+.sec-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:8px}
+.sec-head{display:flex;justify-content:space-between;font-weight:600;font-size:15px}
+.sec-head span:last-child{color:var(--gold)}
+.sec-stocks{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.stk{font-size:12px;padding:3px 8px;border-radius:5px;background:#202832;color:#9fb0c4}
+.stk b{color:var(--up);font-weight:600}
 </style>
 </head>
 <body>
@@ -79,6 +87,7 @@ footer{text-align:center;padding:20px 16px;color:#5b6675;font-size:11px}
   <div class="tabs">
     <button id="tabS" class="on">📊 选股</button>
     <button id="tabM">👀 监控</button>
+    <button id="tabL">🔥 涨停板块</button>
   </div>
 </header>
 
@@ -89,6 +98,7 @@ footer{text-align:center;padding:20px 16px;color:#5b6675;font-size:11px}
     <button data-f="strong">强买点</button>
     <button data-f="good">较好</button>
     <button data-f="watch">观察</button>
+    <button data-f="m60">60分向上</button>
   </div>
   <div class="hint">按「现在是否适合买」打分排序 · 分数高 = 趋势向上且回调到位</div>
   <div class="list" id="list"></div>
@@ -100,10 +110,16 @@ footer{text-align:center;padding:20px 16px;color:#5b6675;font-size:11px}
   <div class="list" id="listM"></div>
 </div>
 
+<div id="pageL" class="hide">
+  <div class="meta" id="metaL">加载中…</div>
+  <div class="hint">今日涨停股按申万行业分组 · 每 30 秒刷新</div>
+  <div class="list" id="listL"></div>
+</div>
+
 <footer>数据仅作形态筛选参考，不构成投资建议</footer>
 
 <script>
-let DATA = [], FILTER = 'all', MON = [];
+let DATA = [], FILTER = 'all', MON = [], LIMITUP = null;
 const gradeOf = s => s >= 118 ? ['强买点','s1'] : s >= 100 ? ['较好','s2'] : s >= 82 ? ['观察','s3'] : ['趋势在','s3'];
 const cls = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
 const pct = v => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
@@ -111,12 +127,13 @@ const pct = v => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
 function renderS(){
   const list = document.getElementById('list');
   const rows = DATA.filter(r => FILTER === 'all' ? true :
+    FILTER === 'm60' ? (r.m60_trend === '多头' || r.m60_trend === '偏多') :
     FILTER === 'strong' ? r.score >= 118 : FILTER === 'good' ? (r.score >= 100 && r.score < 118) :
     (r.score >= 82 && r.score < 100));
   if(!rows.length){ list.innerHTML = '<div class="empty">没有符合条件的股票</div>'; return; }
   list.innerHTML = rows.map(r => {
     const [g, c] = gradeOf(r.score);
-    const tags = r.tags.map(t => `<span class="tag${t.includes('MA20')||t.includes('缩量')?' hot':''}">${t}</span>`).join('');
+    const tags = r.tags.map(t => `<span class="tag${t.includes('MA20')||t.includes('缩量')||t.includes('60分多头')?' hot':''}">${t}</span>`).join('');
     return `<div class="row">
       <div class="left">
         <div class="name">${r.name}<small>${r.code}</small></div>
@@ -124,6 +141,7 @@ function renderS(){
         <div class="sub">现价 <b>${r.close.toFixed(2)}</b> · MA20 ${r.ma20.toFixed(2)}
           · 距MA20 <span class="${cls(r.dist_ma20)}">${r.dist_ma20>0?'+':''}${r.dist_ma20.toFixed(1)}%</span>
           · RSI ${r.rsi ?? '-'}</div>
+        <div class="sub">60分钟：<b>${r.m60_trend || '-'}</b>${r.m60_ma20 != null ? ` · MA20 ${Number(r.m60_ma20).toFixed(2)} / MA60 ${Number(r.m60_ma60).toFixed(2)}` : ''}</div>
         <div class="tags">${tags}</div>
       </div>
       <div class="right">
@@ -150,6 +168,15 @@ function renderM(){
     </div>`).join('');
 }
 
+function renderL(){
+  const list = document.getElementById('listL');
+  if(!LIMITUP || !LIMITUP.sectors || !LIMITUP.sectors.length){ list.innerHTML = '<div class="empty">今日没有涨停股</div>'; return; }
+  list.innerHTML = LIMITUP.sectors.map(s => `<div class="sec-card">
+      <div class="sec-head"><span>${s.sector}</span><span>${s.count} 只</span></div>
+      <div class="sec-stocks">${s.stocks.map(x => `<span class="stk">${x.name} <b>${Number(x.pct).toFixed(1)}%</b></span>`).join('')}</div>
+    </div>`).join('');
+}
+
 function loadS(){
   fetch('api/result').then(r => r.json()).then(d => {
     DATA = d.top || [];
@@ -171,6 +198,15 @@ function loadM(){
   }).catch(e => document.getElementById('metaM').textContent = '加载失败：' + e);
 }
 
+function loadL(){
+  fetch('api/limitup').then(r => r.json()).then(d => {
+    LIMITUP = d;
+    document.getElementById('metaL').innerHTML =
+      `<b>${d.date}</b> · 今日涨停 <b>${d.count}</b> 只 · 共 <b>${(d.sectors || []).length}</b> 个板块 · ${d.ts.slice(11,16)} 更新`;
+    renderL();
+  }).catch(e => document.getElementById('metaL').textContent = '加载失败：' + e);
+}
+
 document.getElementById('filters').onclick = e => {
   if(e.target.tagName !== 'BUTTON') return;
   [...document.querySelectorAll('#filters button')].forEach(b => b.classList.remove('on'));
@@ -180,20 +216,36 @@ document.getElementById('filters').onclick = e => {
 document.getElementById('tabS').onclick = () => {
   document.getElementById('tabS').classList.add('on');
   document.getElementById('tabM').classList.remove('on');
+  document.getElementById('tabL').classList.remove('on');
   document.getElementById('pageS').classList.remove('hide');
   document.getElementById('pageM').classList.add('hide');
+  document.getElementById('pageL').classList.add('hide');
   loadS();
 };
 document.getElementById('tabM').onclick = () => {
   document.getElementById('tabM').classList.add('on');
   document.getElementById('tabS').classList.remove('on');
+  document.getElementById('tabL').classList.remove('on');
   document.getElementById('pageM').classList.remove('hide');
   document.getElementById('pageS').classList.add('hide');
+  document.getElementById('pageL').classList.add('hide');
   loadM();
+};
+document.getElementById('tabL').onclick = () => {
+  document.getElementById('tabL').classList.add('on');
+  document.getElementById('tabS').classList.remove('on');
+  document.getElementById('tabM').classList.remove('on');
+  document.getElementById('pageL').classList.remove('hide');
+  document.getElementById('pageS').classList.add('hide');
+  document.getElementById('pageM').classList.add('hide');
+  loadL();
 };
 
 loadS();
-setInterval(() => { if(!document.getElementById('pageM').classList.contains('hide')) loadM(); }, 30000);
+setInterval(() => {
+  if(!document.getElementById('pageM').classList.contains('hide')) loadM();
+  if(!document.getElementById('pageL').classList.contains('hide')) loadL();
+}, 30000);
 </script>
 </body>
 </html>"""
@@ -251,6 +303,14 @@ class Handler(BaseHTTPRequestHandler):
                 data = RESULT.read_bytes() if RESULT.exists() else b'{"top":[]}'
             except Exception:
                 data = b'{"top":[]}'
+            self._send(data, "application/json; charset=utf-8")
+            return
+        if path.endswith("api/limitup"):
+            try:
+                data = json.dumps(get_limit_up(), ensure_ascii=False).encode()
+            except Exception as e:
+                data = json.dumps({"error": str(e), "count": 0, "sectors": [], "stocks": []},
+                                  ensure_ascii=False).encode()
             self._send(data, "application/json; charset=utf-8")
             return
         if path.endswith("api/watchlist"):

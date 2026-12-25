@@ -152,6 +152,21 @@ def fetch_kline(symbol: str, n: int) -> list:
     return []
 
 
+def fetch_kline60(symbol: str, n: int = 200) -> list:
+    """新浪 60 分钟 K 线（scale=60，单位分钟）。"""
+    for attempt in range(3):
+        try:
+            r = requests.get(KLINE_URL, headers=H, timeout=20, params={
+                "symbol": symbol, "scale": 60, "ma": "no", "datalen": n})
+            arr = r.json()
+            if isinstance(arr, list):
+                arr.sort(key=lambda x: str(x.get("day") or ""))
+                return arr
+        except Exception:
+            time.sleep(0.4 * (attempt + 1))
+    return []
+
+
 # ────────────────────────── 指标 ──────────────────────────
 
 def ma(vals, n):
@@ -174,6 +189,33 @@ def rsi(closes, n=14):
         return 100.0
     rs = gains / losses
     return round(100 - 100 / (1 + rs), 1)
+
+
+def eval_60m(arr):
+    """60 分钟趋势判断：MA5>MA10>MA20>MA60=多头；MA20>MA60 且站上 MA20=偏多；
+    MA20<MA60=空头；其余震荡/数据不足。"""
+    closes = []
+    for it in arr or []:
+        try:
+            closes.append(float(it["close"]))
+        except Exception:
+            continue
+    if len(closes) < 60:
+        return {"m60_trend": "数据不足", "m60_ma5": None, "m60_ma10": None,
+                "m60_ma20": None, "m60_ma60": None, "m60_close": None}
+    m5, m10, m20, m60 = ma(closes, 5), ma(closes, 10), ma(closes, 20), ma(closes, 60)
+    last = closes[-1]
+    if m5 > m10 > m20 > m60:
+        trend = "多头"
+    elif m20 > m60 and last > m20:
+        trend = "偏多"
+    elif m20 < m60:
+        trend = "空头"
+    else:
+        trend = "震荡"
+    return {"m60_trend": trend, "m60_ma5": round(m5, 2), "m60_ma10": round(m10, 2),
+            "m60_ma20": round(m20, 2), "m60_ma60": round(m60, 2),
+            "m60_close": round(last, 2)}
 
 
 def evaluate(code, name, rows):
@@ -436,6 +478,31 @@ def main():
         except Exception as e:
             log(f"  抓行业失败（继续）: {type(e).__name__}: {e}")
 
+    # ── 60 分钟级别判断 ──
+    if results:
+        log("计算60分钟级别判断…")
+        t60 = time.time()
+        sym_by_code = {c: s for c, n, s in pool}
+        by_code = {r["code"]: r for r in results}
+
+        def work60(r):
+            return r["code"], eval_60m(fetch_kline60(sym_by_code.get(r["code"], "")))
+
+        done60 = 0
+        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+            futs = [ex.submit(work60, r) for r in results]
+            for fu in as_completed(futs):
+                try:
+                    code, m = fu.result()
+                except Exception:
+                    continue
+                if code in by_code:
+                    by_code[code].update(m)
+                    done60 += 1
+                if done60 and done60 % 100 == 0:
+                    log(f"  60分钟 {done60}/{len(results)}  {time.time()-t60:.1f}s")
+        log(f"  60分钟判断完成 {done60}/{len(results)} 只，耗时 {time.time()-t60:.1f}s")
+
     # ── 板块共振 ──
     sector_cnt = Counter()
     for r in results:
@@ -479,6 +546,17 @@ def main():
             bonus += 8
             extra.append(f"量能×{r['vol_day']:.1f}")
 
+        m60 = r.get("m60_trend")
+        if m60 == "多头":
+            bonus += 10
+            extra.append("60分多头")
+        elif m60 == "偏多":
+            bonus += 5
+            extra.append("60分偏多")
+        elif m60 == "空头":
+            bonus -= 15
+            extra.append("60分空头")
+
         r["bonus"] = bonus
         r["score"] = r["base_score"] + bonus
         r["tags"] = extra + r["tags"]
@@ -491,12 +569,26 @@ def main():
     # 板块统计（只看合格池）
     sector_top = [{"sector": s, "count": c} for s, c in sector_cnt.most_common(8)]
 
+    # 今日涨停板块（供推送摘要用；页面另有实时接口）
+    limitup_top = []
+    limitup_count = 0
+    try:
+        from limitup import get_limit_up
+        lu = get_limit_up(force=True)
+        limitup_count = int(lu.get("count") or 0)
+        limitup_top = [{"sector": s["sector"], "count": s["count"]}
+                       for s in (lu.get("sectors") or [])[:8]]
+    except Exception as e:
+        log(f"  涨停板块统计失败: {type(e).__name__}: {e}")
+
     out = {
         "date": today,
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "scanned": len(pool),
         "qualified": qualified,
         "sector_top": sector_top,
+        "limitup_count": limitup_count,
+        "limitup_top": limitup_top,
         "top": top,
         "all": results,
     }
