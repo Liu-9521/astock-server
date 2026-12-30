@@ -31,6 +31,12 @@ H = {
 CACHE_TTL = 60
 _CACHE = {"ts": 0.0, "data": None}
 _LOCK = threading.Lock()
+_DB_LOCK = threading.Lock()
+LIMITUP_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS limitup_history ("
+    "date TEXT NOT NULL, ts TEXT NOT NULL, code TEXT NOT NULL, symbol TEXT, "
+    "name TEXT, price REAL, pct REAL, sector TEXT, PRIMARY KEY (date, code))"
+)
 
 
 def _limit_pct(code: str, name: str) -> float:
@@ -134,12 +140,107 @@ def _compute():
     }
 
 
+def _ensure_limitup_table(con):
+    con.execute(LIMITUP_TABLE_SQL)
+
+
+def _save_limitup(data):
+    stocks = data.get("stocks") or []
+    date = str(data.get("date") or "")
+    if not date or not stocks:
+        return
+    ts = str(data.get("ts") or "")
+    try:
+        with _DB_LOCK:
+            con = sqlite3.connect(str(DB), timeout=30)
+            try:
+                con.execute("PRAGMA busy_timeout=30000")
+                _ensure_limitup_table(con)
+                con.execute("DELETE FROM limitup_history WHERE date=?", (date,))
+                con.executemany(
+                    "INSERT OR REPLACE INTO limitup_history"
+                    "(date, ts, code, symbol, name, price, pct, sector) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (date, ts, str(s.get("code") or ""), s.get("symbol"), s.get("name"),
+                         float(s.get("price") or 0), float(s.get("pct") or 0), s.get("sector") or "未分类")
+                        for s in stocks if s.get("code")
+                    ],
+                )
+                con.commit()
+            finally:
+                con.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"limitup_history 写入失败：{exc}", flush=True)
+
+
+def _load_limitup():
+    """读取最新一天的涨停快照（来自 SQLite）。"""
+    try:
+        if not DB.exists():
+            return None
+        with _DB_LOCK:
+            con = sqlite3.connect(str(DB), timeout=30)
+            try:
+                con.execute("PRAGMA busy_timeout=30000")
+                _ensure_limitup_table(con)
+                row = con.execute("SELECT date FROM limitup_history ORDER BY date DESC LIMIT 1").fetchone()
+                if not row:
+                    return None
+                date = str(row[0])
+                rows = con.execute(
+                    "SELECT ts, code, symbol, name, price, pct, sector FROM limitup_history "
+                    "WHERE date=? ORDER BY pct DESC, code ASC",
+                    (date,),
+                ).fetchall()
+            finally:
+                con.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"limitup_history 读取失败：{exc}", flush=True)
+        return None
+    if not rows:
+        return None
+    ts = str(rows[0][0] or date)
+    stocks = []
+    sector_stocks = {}
+    cnt = Counter()
+    for _ts, code, symbol, name, price, pct, sector in rows:
+        sector = sector or "未分类"
+        item = {
+            "code": code,
+            "symbol": symbol,
+            "name": name or "",
+            "price": float(price or 0),
+            "pct": float(pct or 0),
+            "sector": sector,
+        }
+        stocks.append(item)
+        sector_stocks.setdefault(sector, []).append(item)
+        cnt[sector] += 1
+    sectors = []
+    for sector, c in cnt.most_common():
+        arr = sorted(sector_stocks[sector], key=lambda x: (-x["pct"], x["code"]))
+        sectors.append({"sector": sector, "count": c, "stocks": arr})
+    return {
+        "date": date,
+        "ts": ts,
+        "count": len(stocks),
+        "sectors": sectors,
+        "stocks": stocks,
+    }
+
+
 def get_limit_up(force: bool = False) -> dict:
-    now = time.time()
-    with _LOCK:
-        if not force and _CACHE["data"] is not None and now - _CACHE["ts"] < CACHE_TTL:
-            return _CACHE["data"]
+    # 查询优先读数据库快照，只有每日收盘任务 force=True 时才重新抓取新浪
+    if not force:
+        loaded = _load_limitup()
+        if loaded is not None:
+            with _LOCK:
+                _CACHE["ts"] = time.time()
+                _CACHE["data"] = loaded
+            return loaded
     data = _compute()
+    _save_limitup(data)
     with _LOCK:
         _CACHE["ts"] = time.time()
         _CACHE["data"] = data

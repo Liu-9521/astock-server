@@ -228,7 +228,8 @@ def hist_ohlc(code: str, n: int = 120) -> list:
 
 
 def hist_60min(code: str, n: int = 240) -> list:
-    """60 分钟 K 线（腾讯接口），返回 [{t,o,h,l,c}]，t 为 YYYYMMDDHHMM。"""
+    """60 分钟 K 线（腾讯接口，失败时回退新浪），返回 [{t,o,h,l,c}]。"""
+    out = []
     try:
         url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={code},m60,,{n}"
         req = __import__("urllib.request", fromlist=["Request"]).Request(
@@ -237,13 +238,26 @@ def hist_60min(code: str, n: int = 240) -> list:
             req, timeout=12).read().decode("utf-8", "ignore")
         j = json.loads(raw)
         arr = j["data"][code]["m60"]
-        out = []
         for r in arr:
             o, c, h, l = float(r[1]), float(r[2]), float(r[3]), float(r[4])
             out.append({"t": r[0], "o": o, "c": c, "h": h, "l": l})
-        return out[-n:]
     except Exception:
-        return []
+        out = []
+    if not out:
+        try:
+            url = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                   f"CN_MarketData.getKLineData?symbol={code}&scale=60&ma=no&datalen={n}")
+            arr = json.loads(_get(url))
+            for r in arr:
+                t = "".join(ch for ch in str(r.get("day") or "") if ch.isdigit())[:12]
+                out.append({
+                    "t": t,
+                    "o": float(r["open"]), "c": float(r["close"]),
+                    "h": float(r["high"]), "l": float(r["low"]),
+                })
+        except Exception:
+            out = []
+    return out[-n:]
 
 
 _mkt_cache = {"ts": 0.0, "state": None}
@@ -600,10 +614,105 @@ def _mid_pool() -> list:
             if x.get("group") == "选股池" and x.get("code")]
 
 
+_sig60_cache: dict = {}
+SIG60_TTL = 300
+
+
+def _fmt_60time(t: str) -> str:
+    t = str(t or "")
+    if len(t) >= 12:
+        return f"{t[4:6]}-{t[6:8]} {t[8:10]}:{t[10:12]}"
+    return t
+
+
+def _calc_60m_signal(code: str) -> dict:
+    """基于 60 分钟 K 线计算最近一次 5/20 均线金叉/死叉及当前趋势。"""
+    now = time.time()
+    hit = _sig60_cache.get(code)
+    if hit and now - hit[0] < SIG60_TTL:
+        return hit[1]
+    raw = hist_60min(code, 160)
+    data = {}
+    try:
+        closes = [float(r["c"]) for r in raw]
+        times = [r["t"] for r in raw]
+        if len(closes) >= 21:
+            f, s = 5, 20
+            maf = sum(closes[-f:]) / f
+            mas = sum(closes[-s:]) / s
+            if maf > mas:
+                trend = "多头"
+            elif maf < mas:
+                trend = "空头"
+            else:
+                trend = "震荡"
+            last = None
+            for i in range(s, len(closes)):
+                f0 = _sma(closes, i - 1, f)
+                f1 = _sma(closes, i, f)
+                s0 = _sma(closes, i - 1, s)
+                s1 = _sma(closes, i, s)
+                if None in (f0, f1, s0, s1):
+                    continue
+                sig = 0
+                if f0 <= s0 and f1 > s1:
+                    sig = 1
+                elif f0 >= s0 and f1 < s1:
+                    sig = -1
+                if sig:
+                    last = {"sig": sig, "price": round(closes[i], 3),
+                            "t": _fmt_60time(times[i]), "period": "60"}
+            data = {"trend": trend, "ma5": round(maf, 3), "ma20": round(mas, 3),
+                    "last_signal": last}
+    except Exception:
+        data = {}
+    _sig60_cache[code] = (now, data)
+    return data
+
+
+def enrich_mid_pool(pool: list) -> list:
+    """给选股池补上最近 60 分钟 K 线信号（带 5 分钟缓存）。"""
+    codes = [x.get("code") for x in (pool or []) if x.get("code")]
+    now = time.time()
+    missing = [c for c in codes
+               if not (_sig60_cache.get(c) and now - _sig60_cache[c][0] < SIG60_TTL)]
+    if missing:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                list(ex.map(_calc_60m_signal, missing))
+        except Exception:
+            for c in missing:
+                try:
+                    _calc_60m_signal(c)
+                except Exception:
+                    pass
+    out = []
+    for x in (pool or []):
+        item = dict(x)
+        hit = _sig60_cache.get(item.get("code"))
+        data = hit[1] if hit else {}
+        if data:
+            item["last_signal"] = data.get("last_signal")
+            item["m60"] = {"trend": data.get("trend"),
+                           "ma5": data.get("ma5"),
+                           "ma20": data.get("ma20")}
+        out.append(item)
+    return out
+
+
 def _ma_at(closes: list, n: int):
-    if len(closes) < n:
+    vals = []
+    for x in (closes or []):
+        v = x.get("close") if isinstance(x, dict) else x
+        if v is not None:
+            try:
+                vals.append(float(v))
+            except Exception:
+                pass
+    if len(vals) < n:
         return None
-    return sum(closes[-n:]) / float(n)
+    return sum(vals[-n:]) / float(n)
 
 
 def _tick_mid(d: dict, prices: dict, mkt: dict, sell_fn) -> None:

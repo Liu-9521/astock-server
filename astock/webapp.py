@@ -10,11 +10,13 @@ import platform
 import re
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.parse
 import urllib.request
 from dataclasses import asdict
@@ -32,8 +34,76 @@ WEB_DIR = BASE / "web"
 IPTV_DIR = Path("/home/astock/.dsh/dsh_wechat/iptv")
 PORT = 8080
 
-_sig_cache = {"ts": 0.0, "data": None, "running": False}
+_sig_cache = {"ts": 0.0, "data": {}, "running": False, "code_ts": {}}
 _sig_lock = threading.Lock()
+_sig_db_lock = threading.Lock()
+_SIGNAL_DB = Path("/home/astock/.dsh/dsh_wechat/quant/screener.db")
+_quote_cache = {"ts": 0.0, "quotes": {}}
+_quote_lock = threading.Lock()
+
+
+def _sig_db_load(codes=None):
+    """从 SQLite 读取已计算的监控信号。"""
+    out = {}
+    ts = {}
+    try:
+        with _sig_db_lock:
+            con = sqlite3.connect(str(_SIGNAL_DB), timeout=30)
+            try:
+                con.execute("PRAGMA busy_timeout=30000")
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS monitor_signals ("
+                    "code TEXT NOT NULL, period TEXT NOT NULL, data TEXT, "
+                    "updated_at REAL, PRIMARY KEY (code, period))"
+                )
+                sql = "SELECT code, period, data, updated_at FROM monitor_signals"
+                params = ()
+                if codes is not None:
+                    code_list = [str(c) for c in codes if c]
+                    if not code_list:
+                        return {}, {}
+                    sql += " WHERE code IN (%s)" % ",".join("?" * len(code_list))
+                    params = tuple(code_list)
+                rows = con.execute(sql, params).fetchall()
+            finally:
+                con.close()
+        for code, period, data_s, updated_at in rows:
+            try:
+                item = out.setdefault(code, {})
+                item[period] = json.loads(data_s) if data_s else None
+                ts[code] = max(ts.get(code, 0.0), float(updated_at or 0))
+            except Exception:
+                continue
+    except Exception as exc:  # noqa: BLE001
+        print(f"monitor_signals 读取失败：{exc}", flush=True)
+    return out, ts
+
+
+def _sig_db_save(code, item):
+    """把单只股票的信号结果写入 SQLite，服务重启后可直接复用。"""
+    try:
+        now = time.time()
+        with _sig_db_lock:
+            con = sqlite3.connect(str(_SIGNAL_DB), timeout=30)
+            try:
+                con.execute("PRAGMA busy_timeout=30000")
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS monitor_signals ("
+                    "code TEXT NOT NULL, period TEXT NOT NULL, data TEXT, "
+                    "updated_at REAL, PRIMARY KEY (code, period))"
+                )
+                for period in ("day", "m60"):
+                    val = item.get(period)
+                    con.execute(
+                        "INSERT OR REPLACE INTO monitor_signals(code, period, data, updated_at) "
+                        "VALUES(?, ?, ?, ?)",
+                        (code, period, json.dumps(val, ensure_ascii=False) if val is not None else None, now),
+                    )
+                con.commit()
+            finally:
+                con.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"monitor_signals 写入失败：{exc}", flush=True)
 
 ARIA2_RPC = "http://127.0.0.1:6800/jsonrpc"
 ARIA2_SECRET = "astock"
@@ -778,8 +848,27 @@ class Handler(BaseHTTPRequestHandler):
     def api_quotes(self):
         cfg = _cfg()
         watchlist = cfg.get("watchlist", [])
-        feed = mon.build_feed(cfg.get("source", "auto"), watchlist, cfg)
-        quotes = feed.fetch([w["code"] for w in watchlist])
+        codes = [w["code"] for w in watchlist if w.get("code")]
+        now = time.time()
+        with _quote_lock:
+            cached = dict(_quote_cache.get("quotes") or {})
+            fresh = now - float(_quote_cache.get("ts") or 0) < 20
+        missing = [c for c in codes if c not in cached]
+        if (not fresh) or missing:
+            feed = mon.build_feed(cfg.get("source", "auto"), watchlist, cfg)
+            fetch_codes = missing if (fresh and missing) else codes
+            new_quotes = feed.fetch(fetch_codes)
+            with _quote_lock:
+                if fresh and missing:
+                    merged = dict(_quote_cache.get("quotes") or {})
+                    merged.update(new_quotes)
+                    _quote_cache["quotes"] = merged
+                else:
+                    _quote_cache["quotes"] = dict(new_quotes)
+                _quote_cache["ts"] = time.time()
+                quotes = dict(_quote_cache.get("quotes") or {})
+        else:
+            quotes = cached
         rows = []
         for item in watchlist:
             code = item.get("code")
@@ -814,15 +903,37 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def api_signals(self):
-        """信号计算很重（每只 2 次 K 线请求），改为后台线程算，接口立即返回缓存。"""
+        """信号计算很重（每只 2 次 K 线请求），按标的缓存并在后台补算缺失/过期项。"""
+        cfg = _cfg()
+        codes = []
+        for w in cfg.get("watchlist", []) or []:
+            code = str(w.get("code") or "").strip()
+            if code and code not in codes:
+                codes.append(code)
         now = time.time()
         with _sig_lock:
-            if _sig_cache["data"] and now - _sig_cache["ts"] < 600:
-                return _sig_cache["data"]
-            if not _sig_cache["running"]:
+            known = set((_sig_cache.get("data") or {}).keys())
+        missing = [c for c in codes if c not in known]
+        if missing:
+            db_data, db_ts = _sig_db_load(missing)
+            if db_data:
+                with _sig_lock:
+                    data = _sig_cache.setdefault("data", {})
+                    code_ts = _sig_cache.setdefault("code_ts", {})
+                    for c, item in db_data.items():
+                        data.setdefault(c, item)
+                        if db_ts.get(c):
+                            code_ts.setdefault(c, db_ts[c])
+        with _sig_lock:
+            data = _sig_cache.get("data") or {}
+            code_ts = _sig_cache.get("code_ts") or {}
+            out = {c: data[c] for c in codes if c in data}
+            stale = [c for c in codes
+                     if c not in data or now - float(code_ts.get(c) or 0) > 1500]
+            if stale and not _sig_cache.get("running"):
                 _sig_cache["running"] = True
-                threading.Thread(target=_compute_signals, daemon=True).start()
-            return _sig_cache["data"] or {}
+                threading.Thread(target=_compute_signals, args=(stale,), daemon=True).start()
+            return out
 
     def api_watchlist(self, body):
         action = str(body.get("action") or "")
@@ -1993,25 +2104,55 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "best": best["node"], "speed": best["speed"], "results": results}
 
 
-def _compute_signals():
-    """后台计算全部标的的信号（串行，避免被行情接口限流）。"""
+def _compute_signals(codes=None):
+    """后台并行计算指定标的的信号，按标的增量写缓存。"""
     try:
         cfg = _cfg()
-        out = {}
-        for w in cfg.get("watchlist", []):
-            code = w.get("code")
-            if not code:
-                continue
+        if codes is None:
+            codes = [w.get("code") for w in cfg.get("watchlist", []) if w.get("code")]
+        codes = list(dict.fromkeys(str(c).strip() for c in codes if c))
+        now = datetime.now()
+        hhmm = now.strftime("%H:%M")
+        try:
+            trading_day = mon.is_trading_day(cfg, now)
+        except Exception:  # noqa: BLE001
+            trading_day = now.weekday() < 5
+        # 交易日盘中（含尾盘一分钟线更新）必须直接抓最新 K 线，不能整天吃旧 DB；
+        # 盘前/盘后/周末才优先读本地缓存，减少请求频率。
+        live_kline = bool(trading_day and "09:30" <= hhmm <= "15:55")
+
+        def one(code):
             item = {}
             for period, unit in (("day", "日"), ("m60", "根")):
                 try:
-                    bars = mon.fetch_kline(code, 130, period)
+                    bars = mon.fetch_kline(code, 130, period, prefer_db=not live_kline)
+                except Exception:  # noqa: BLE001
+                    bars = []
+                if live_kline and len(bars) < 30:
+                    try:
+                        bars = mon.load_kline_local(code, 130, period) or bars
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
                     item[period] = compute_signal(bars, unit)
                 except Exception:  # noqa: BLE001
                     item[period] = None
-            out[code] = item
-        with _sig_lock:
-            _sig_cache.update(ts=time.time(), data=out)
+            return code, item
+
+        if not codes:
+            return
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(one, code) for code in codes]
+            for fut in as_completed(futures):
+                try:
+                    code, item = fut.result()
+                except Exception:  # noqa: BLE001
+                    continue
+                with _sig_lock:
+                    _sig_cache.setdefault("data", {})[code] = item
+                    _sig_cache.setdefault("code_ts", {})[code] = time.time()
+                    _sig_cache["ts"] = time.time()
+                _sig_db_save(code, item)
     finally:
         with _sig_lock:
             _sig_cache["running"] = False

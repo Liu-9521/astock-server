@@ -38,6 +38,7 @@ import os
 import queue
 import random
 import smtplib
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -68,6 +69,8 @@ TENCENT_MINUTE_KLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline?para
 MINUTE_PERIODS = ("m5", "m15", "m30", "m60")
 SINA_KLINE_URL = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                   "CN_MarketData.getKLineData?symbol={code}&scale=240&ma=no&datalen={count}")
+SINA_MINUTE_KLINE_URL = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                         "CN_MarketData.getKLineData?symbol={code}&scale={scale}&ma=no&datalen={count}")
 HTTP_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -78,6 +81,8 @@ HTTP_HEADERS = {
 BATCH_SIZE = 60          # 单次请求的代码数量
 HTTP_TIMEOUT = 10        # 秒
 HTTP_RETRY = 3           # 每个数据源的重试次数
+KLINE_DB = Path("/home/astock/.dsh/dsh_wechat/futures/kline.db")
+SCREENER_DB = Path("/home/astock/.dsh/dsh_wechat/quant/screener.db")
 
 DEFAULT_CONFIG: Dict = {
     "source": "auto",                       # auto / tencent / sina / demo
@@ -709,7 +714,73 @@ def review_prediction(cfg: Dict, notifier=None, reporter=None) -> Optional[Dict]
             "cum_n": n, "cum_hit": avg_hit}
 
 
-def fetch_kline(code: str, count: int = 160, period: str = "day") -> List[KLine]:
+def load_kline_local(code: str, count: int = 160, period: str = "day") -> List[KLine]:
+    """优先从本地数据库读取 K 线，避免频繁请求外部行情接口。"""
+    code = str(code or "").strip().lower()
+    if not code:
+        return []
+    count = max(20, min(800, int(count or 160)))
+    try:
+        if period == "m60":
+            if not KLINE_DB.exists():
+                return []
+            con = sqlite3.connect(str(KLINE_DB), timeout=15)
+            try:
+                rows = con.execute(
+                    "SELECT dt, o, h, l, c, v FROM bars "
+                    "WHERE symbol=? AND period='60' ORDER BY dt DESC LIMIT ?",
+                    (code, count),
+                ).fetchall()
+            finally:
+                con.close()
+            rows.reverse()
+            return [
+                KLine(str(dt)[:16], safe_float(o) or 0.0, safe_float(c) or 0.0,
+                      safe_float(h) or 0.0, safe_float(l) or 0.0, safe_float(v) or 0.0)
+                for dt, o, h, l, c, v in rows
+            ]
+        if period == "day":
+            raw_code = code[2:] if code[:2] in ("sh", "sz", "bj") else code
+            if SCREENER_DB.exists():
+                con = sqlite3.connect(str(SCREENER_DB), timeout=15)
+                try:
+                    rows = con.execute(
+                        "SELECT date, open, high, low, close, volume FROM kline "
+                        "WHERE code=? ORDER BY date DESC LIMIT ?",
+                        (raw_code, count),
+                    ).fetchall()
+                finally:
+                    con.close()
+                rows.reverse()
+                if len(rows) >= min(30, count):
+                    return [
+                        KLine(str(date)[:10], safe_float(o) or 0.0, safe_float(c) or 0.0,
+                              safe_float(h) or 0.0, safe_float(l) or 0.0, safe_float(v) or 0.0)
+                        for date, o, h, l, c, v in rows
+                    ]
+            if KLINE_DB.exists():
+                con = sqlite3.connect(str(KLINE_DB), timeout=15)
+                try:
+                    rows = con.execute(
+                        "SELECT dt, o, h, l, c, v FROM bars "
+                        "WHERE symbol=? AND period='day' ORDER BY dt DESC LIMIT ?",
+                        (code, count),
+                    ).fetchall()
+                finally:
+                    con.close()
+                rows.reverse()
+                if len(rows) >= min(30, count):
+                    return [
+                        KLine(str(dt)[:10], safe_float(o) or 0.0, safe_float(c) or 0.0,
+                              safe_float(h) or 0.0, safe_float(l) or 0.0, safe_float(v) or 0.0)
+                        for dt, o, h, l, c, v in rows
+                    ]
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("stock_monitor").warning("本地K线读取失败（%s %s）：%s", code, period, exc)
+    return []
+
+
+def fetch_kline(code: str, count: int = 160, period: str = "day", prefer_db: bool = True) -> List[KLine]:
     """获取 K 线，返回按时间升序的列表。
 
     period="day" 取日线（前复权，腾讯为主源、新浪为备用）；
@@ -718,8 +789,14 @@ def fetch_kline(code: str, count: int = 160, period: str = "day") -> List[KLine]
     count = max(20, min(800, int(count)))
     logger = logging.getLogger("stock_monitor")
 
+    if prefer_db and period in ("day", "m60"):
+        local = load_kline_local(code, count, period)
+        if len(local) >= min(30, count):
+            return local[-count:]
+
     # --- 分钟线 ---
     if period in MINUTE_PERIODS:
+        bars = []
         try:
             url = TENCENT_MINUTE_KLINE_URL.format(code=code, period=period, count=count)
             raw = BaseFeed._http_get(url, encoding="utf-8")
@@ -732,14 +809,43 @@ def fetch_kline(code: str, count: int = 160, period: str = "day") -> List[KLine]
                       safe_float(row[4]) or 0.0, safe_float(row[5]) or 0.0)
                 for row in rows if len(row) >= 6
             ]
-            if bars:
-                return bars[-count:]
-            logger.warning("分钟 K 线返回空数据（%s %s）", code, period)
         except Exception as exc:
             logger.error("分钟 K 线获取失败（%s %s）：%s", code, period, exc)
+        # 腾讯对北交所等分钟线经常返回空或很少，失败时回退新浪
+        if len(bars) < min(30, count):
+            try:
+                scale = period[1:] if period.startswith("m") else "60"
+                raw = BaseFeed._http_get(
+                    SINA_MINUTE_KLINE_URL.format(code=code, scale=scale, count=count),
+                    encoding="utf-8",
+                )
+                rows = json.loads(raw) or []
+                sina_bars = []
+                for row in rows:
+                    if not isinstance(row, dict) or not row.get("day"):
+                        continue
+                    day = str(row.get("day") or "").strip()
+                    if len(day) >= 16:
+                        day = day[:16]
+                    sina_bars.append(KLine(
+                        day,
+                        safe_float(row.get("open")) or 0.0,
+                        safe_float(row.get("close")) or 0.0,
+                        safe_float(row.get("high")) or 0.0,
+                        safe_float(row.get("low")) or 0.0,
+                        (safe_float(row.get("volume")) or 0.0) / 100,
+                    ))
+                if len(sina_bars) > len(bars):
+                    bars = sina_bars
+            except Exception as exc:
+                logger.warning("新浪分钟 K 线备用获取失败（%s %s）：%s", code, period, exc)
+        if bars:
+            return bars[-count:]
+        logger.warning("分钟 K 线返回空数据（%s %s）", code, period)
         return []
 
     # --- 日线 ---
+    bars = []
     try:
         raw = BaseFeed._http_get(TENCENT_KLINE_URL.format(code=code, count=count), encoding="utf-8")
         node = ((json.loads(raw).get("data") or {}).get(code)) or {}
@@ -748,27 +854,28 @@ def fetch_kline(code: str, count: int = 160, period: str = "day") -> List[KLine]
             # 腾讯字段顺序：日期 / 开 / 收 / 高 / 低 / 成交量(手)
             KLine(str(row[0]), safe_float(row[1]) or 0.0, safe_float(row[2]) or 0.0,
                   safe_float(row[3]) or 0.0, safe_float(row[4]) or 0.0, safe_float(row[5]) or 0.0)
-            for row in rows if len(row) >= 6
+                for row in rows if len(row) >= 6
         ]
-        if bars:
-            return bars[-count:]
     except Exception as exc:
         logger.warning("腾讯 K 线获取失败（%s）：%s", code, exc)
 
-    try:
-        raw = BaseFeed._http_get(SINA_KLINE_URL.format(code=code, count=count), encoding="utf-8")
-        rows = json.loads(raw)
-        bars = [
-            # 新浪成交量单位是「股」，这里统一换算成「手」
-            KLine(str(row["day"]), safe_float(row["open"]) or 0.0, safe_float(row["close"]) or 0.0,
-                  safe_float(row["high"]) or 0.0, safe_float(row["low"]) or 0.0,
-                  (safe_float(row["volume"]) or 0.0) / 100)
-            for row in rows if isinstance(row, dict) and row.get("day")
-        ]
-        return bars[-count:]
-    except Exception as exc:
-        logger.error("K 线获取失败（%s）：%s", code, exc)
-        return []
+    # 北交所等腾讯只返回 1 根日线时，回退新浪拉完整历史
+    if len(bars) < min(30, count):
+        try:
+            raw = BaseFeed._http_get(SINA_KLINE_URL.format(code=code, count=count), encoding="utf-8")
+            rows = json.loads(raw) or []
+            sina_bars = [
+                # 新浪成交量单位是「股」，这里统一换算成「手」
+                KLine(str(row["day"]), safe_float(row["open"]) or 0.0, safe_float(row["close"]) or 0.0,
+                      safe_float(row["high"]) or 0.0, safe_float(row["low"]) or 0.0,
+                      (safe_float(row["volume"]) or 0.0) / 100)
+                for row in rows if isinstance(row, dict) and row.get("day")
+            ]
+            if len(sina_bars) > len(bars):
+                bars = sina_bars
+        except Exception as exc:
+            logger.error("K 线获取失败（%s）：%s", code, exc)
+    return bars[-count:]
 
 
 def guess_market_prefix(code: str) -> str:
