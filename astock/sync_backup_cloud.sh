@@ -34,8 +34,27 @@ rclone delete "alist:/夸克/astock-backup/extra/" --min-age 14d --include "*.ta
 say "清理结果: $?"
 
 say "同步密钥文件（600 权限，仅本人网盘）"
+# 每次云同步前从当前 secrets.json 生成当日快照，避免 30 天清理后云端/本地没有新快照
+SEC_SRC="/home/astock/.dsh/secrets.json"
+SEC_DIR="/opt/media/backup-secrets"
+SEC_DST="$SEC_DIR/secrets-$(date +%Y%m%d).json"
+mkdir -p "$SEC_DIR"
+if [ -f "$SEC_SRC" ]; then
+  if [ ! -s "$SEC_DST" ] || ! cmp -s "$SEC_SRC" "$SEC_DST"; then
+    cp -p "$SEC_SRC" "$SEC_DST"
+    chmod 600 "$SEC_DST"
+    say "secrets 快照已生成/更新: $SEC_DST"
+  else
+    say "secrets 快照未变化: $SEC_DST"
+  fi
+  # 与云端清理策略一致，本地保留最近 30 天
+  find "$SEC_DIR" -maxdepth 1 -name 'secrets-*.json' -mtime +30 -delete 2>/dev/null || true
+else
+  say "secrets 源文件不存在，跳过快照: $SEC_SRC"
+fi
 rclone sync /opt/media/backup-secrets/ "alist:/夸克/astock-backup/secrets/" >>"$LOG" 2>&1
 say "secrets 结果: $?"
 rclone delete "alist:/夸克/astock-backup/secrets/" --min-age 30d --include "*.json" >>"$LOG" 2>&1
+say "secrets 云端清理结果: $?"
 
 say "===== 云同步结束 ====="

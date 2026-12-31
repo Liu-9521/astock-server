@@ -10,6 +10,14 @@ OUT="$BACKUP_DIR/astock_backup_$DATE.tar.gz"
 
 mkdir -p "$BACKUP_DIR"
 
+# 把 /etc/systemd/system 下的全部 service/timer 单元纳入备份，
+# 用相对根目录的路径传给 tar -C /，避免依赖当前工作目录的 glob。
+UNIT_FILES=()
+for f in /etc/systemd/system/*.service /etc/systemd/system/*.timer; do
+  [ -e "$f" ] && UNIT_FILES+=("${f#/}")
+done
+
+ERR_LOG="$BACKUP_DIR/astock_backup_${DATE}.tar.err"
 tar -czf "$OUT" --exclude='*.apk' \
   -C / \
   opt/astock/config.json \
@@ -19,6 +27,8 @@ tar -czf "$OUT" --exclude='*.apk' \
   opt/astock/web \
   opt/astock/main.py \
   opt/astock/webapp.py \
+  opt/astock/backup.sh \
+  opt/astock/sync_backup_cloud.sh \
   opt/astock/tg_bot.py \
   opt/astock/check_traffic.py \
   opt/astock/daily_traffic.py \
@@ -29,23 +39,37 @@ tar -czf "$OUT" --exclude='*.apk' \
   etc/samba/smb.conf \
   etc/minidlna.conf \
   etc/aria2/aria2.conf \
-  etc/systemd/system/astock-monitor.service \
-  etc/systemd/system/astock-web.service \
-  etc/systemd/system/reports-web.service \
-  etc/systemd/system/tg-bot.service \
-  etc/systemd/system/aria2.service \
-  etc/systemd/system/mihomo.service \
-  etc/systemd/system/qbittorrent.service \
-  etc/systemd/system/traffic-check.service \
-  etc/systemd/system/traffic-check.timer \
-  etc/systemd/system/traffic-daily.service \
-  etc/systemd/system/traffic-daily.timer \
-  etc/systemd/system/kuma-sync.service \
-  etc/systemd/system/kuma-sync.timer \
-  etc/systemd/system/dsh-web.service \
+  "${UNIT_FILES[@]}" \
   etc/sudoers.d/astock-mihomo \
   etc/sudoers.d/dsh-web \
-  2>/dev/null || true
+  2>"$ERR_LOG"
+RC=$?
+
+if [ "$RC" -eq 0 ]; then
+  if [ -s "$ERR_LOG" ]; then
+    echo "backup warning: tar stderr saved to $ERR_LOG" >&2
+    cat "$ERR_LOG" >&2
+  else
+    rm -f "$ERR_LOG"
+  fi
+elif [ "$RC" -eq 1 ]; then
+  # GNU tar 退出码 1 表示有文件在读取期间发生变化（如运行中的数据库/日志），
+  # 包通常仍完整；用 gzip -t 校验通过则保留备份并记录警告，否则视为失败。
+  if gzip -t "$OUT" >/dev/null 2>&1; then
+    echo "backup warning: tar exit 1 (files changed while reading); archive verified; see $ERR_LOG" >&2
+    cat "$ERR_LOG" >&2
+  else
+    echo "backup failed: tar exit 1 and gzip integrity check failed; see $ERR_LOG" >&2
+    echo "backup failed: tar exit 1, gzip integrity check failed" >> "$ERR_LOG"
+    rm -f "$OUT"
+    exit 1
+  fi
+else
+  echo "backup failed: tar exit $RC; see $ERR_LOG" >&2
+  echo "backup failed: tar exit $RC" >> "$ERR_LOG"
+  rm -f "$OUT"
+  exit 1
+fi
 
 if [ ! -s "$OUT" ]; then
   echo "backup failed: $OUT not created" >&2
@@ -54,6 +78,7 @@ fi
 
 # 保留最近 60 天（每天约 28MB，两个月约 1.7GB）
 find "$BACKUP_DIR" -maxdepth 1 -name 'astock_backup_*.tar.gz' -mtime +60 -delete 2>/dev/null || true
+find "$BACKUP_DIR" -maxdepth 1 -name 'astock_backup_*.tar.err' -mtime +60 -delete 2>/dev/null || true
 
 # 记忆文件独立明文快照：不依赖 tar 解包，Samba 里直接可见
 # 注意：这里只增不删主文件，只按 60 天清理历史快照副本
