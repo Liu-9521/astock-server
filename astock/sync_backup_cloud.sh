@@ -41,8 +41,10 @@ SEC_DST="$SEC_DIR/secrets-$(date +%Y%m%d).json"
 mkdir -p "$SEC_DIR"
 if [ -f "$SEC_SRC" ]; then
   if [ ! -s "$SEC_DST" ] || ! cmp -s "$SEC_SRC" "$SEC_DST"; then
-    cp -p "$SEC_SRC" "$SEC_DST"
+    # 不要用 cp -p：会保留源文件的旧 mtime，可能被下面的 30 天清理立刻删掉
+    cp "$SEC_SRC" "$SEC_DST"
     chmod 600 "$SEC_DST"
+    if [ "$(id -u)" = "0" ]; then chown astock:astock "$SEC_DST"; fi
     say "secrets 快照已生成/更新: $SEC_DST"
   else
     say "secrets 快照未变化: $SEC_DST"
