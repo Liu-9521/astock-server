@@ -3,6 +3,8 @@
 # /opt/media/backup 里的 astock_backup_*.tar.gz 每天约 556MB、60 天 33GB，云端扛不住
 # 云端只存：① memory 明文快照 ② extra 小包（约 20K/天）③ 云端保留 14 天
 set -u
+# rclone 配置在 astock 用户目录；systemd 服务以 root 运行，需显式指定配置
+export RCLONE_CONFIG="/home/astock/.config/rclone/rclone.conf"
 LOG="/opt/astock/sync_backup.log"
 say() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 

@@ -1232,6 +1232,27 @@ class RuleEngine:
         self.per_item = {
             item["code"]: item for item in cfg.get("watchlist", []) if isinstance(item, dict)
         }
+        # 报警排除分组：涨停池只用于展示/观察，不参与报警与推送
+        if "exclude_groups" in alert_cfg:
+            raw_exclude = alert_cfg.get("exclude_groups") or []
+        else:
+            raw_exclude = ["涨停池"]
+        self.exclude_groups = {
+            str(g).strip() for g in raw_exclude if str(g).strip()
+        }
+        self._groups_by_code: Dict[str, set] = {}
+        for item in cfg.get("watchlist", []) or []:
+            if not isinstance(item, dict):
+                continue
+            item_code = str(item.get("code") or "").strip()
+            if not item_code:
+                continue
+            item_group = str(item.get("group") or DEFAULT_GROUP).strip()
+            self._groups_by_code.setdefault(item_code, set()).add(item_group)
+        self._excluded_codes = {
+            item_code for item_code, groups in self._groups_by_code.items()
+            if groups and groups.issubset(self.exclude_groups)
+        }
         self._history: Dict[str, deque] = defaultdict(deque)
         self._last_alert: Dict[str, float] = {}     # 按股票代码冷却（同一股票冷却期内只报一次）
 
@@ -1256,32 +1277,34 @@ class RuleEngine:
         for code, quote in quotes.items():
             if quote.price is None:
                 continue
+            limitup_only = code in self._excluded_codes
             if quote.is_index and not self.alert_on_index:
                 continue
             thresholds = self._thresholds(code)
 
-            # 1) 自定义价格上下限
-            upper, lower = thresholds.get("upper"), thresholds.get("lower")
-            if upper is not None and quote.price >= upper:
-                fired.append(self._make(stamp, quote, "价格上限",
-                                        f"现价 {quote.price:.3f} 触及/突破上限 {upper:.3f}"))
-            if lower is not None and quote.price <= lower:
-                fired.append(self._make(stamp, quote, "价格下限",
-                                        f"现价 {quote.price:.3f} 触及/跌破下限 {lower:.3f}"))
+            if not limitup_only:
+                # 1) 自定义价格上下限
+                upper, lower = thresholds.get("upper"), thresholds.get("lower")
+                if upper is not None and quote.price >= upper:
+                    fired.append(self._make(stamp, quote, "价格上限",
+                                            f"现价 {quote.price:.3f} 触及/突破上限 {upper:.3f}"))
+                if lower is not None and quote.price <= lower:
+                    fired.append(self._make(stamp, quote, "价格下限",
+                                            f"现价 {quote.price:.3f} 触及/跌破下限 {lower:.3f}"))
 
-            # 2) 涨跌幅超限
-            limit = thresholds.get("change_pct")
-            if limit and quote.change_pct is not None and abs(quote.change_pct) >= limit:
-                direction = "涨幅" if quote.change_pct > 0 else "跌幅"
-                fired.append(self._make(stamp, quote, "涨跌幅超限",
-                                        f"{direction} {quote.change_pct:+.2f}% 超过阈值 {limit:.2f}%"))
+                # 2) 涨跌幅超限
+                limit = thresholds.get("change_pct")
+                if limit and quote.change_pct is not None and abs(quote.change_pct) >= limit:
+                    direction = "涨幅" if quote.change_pct > 0 else "跌幅"
+                    fired.append(self._make(stamp, quote, "涨跌幅超限",
+                                            f"{direction} {quote.change_pct:+.2f}% 超过阈值 {limit:.2f}%"))
 
-            # 3) 涨停 / 跌停
-            if self.limit_updown:
-                if quote.limit_up and quote.price >= quote.limit_up - 1e-6:
-                    fired.append(self._make(stamp, quote, "涨停", f"现价 {quote.price:.3f} 触及涨停价 {quote.limit_up:.3f}"))
-                elif quote.limit_down and quote.price <= quote.limit_down + 1e-6:
-                    fired.append(self._make(stamp, quote, "跌停", f"现价 {quote.price:.3f} 触及跌停价 {quote.limit_down:.3f}"))
+                # 3) 涨停 / 跌停
+                if self.limit_updown:
+                    if quote.limit_up and quote.price >= quote.limit_up - 1e-6:
+                        fired.append(self._make(stamp, quote, "涨停", f"现价 {quote.price:.3f} 触及涨停价 {quote.limit_up:.3f}"))
+                    elif quote.limit_down and quote.price <= quote.limit_down + 1e-6:
+                        fired.append(self._make(stamp, quote, "跌停", f"现价 {quote.price:.3f} 触及跌停价 {quote.limit_down:.3f}"))
 
             # 4) 瞬时异动（窗口内相对变动）
             history = self._history[code]
