@@ -11,7 +11,19 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 LIVE = Path(os.environ.get("QLIVE") or (BASE / "live.json"))
+CONFIG = Path("/opt/astock/config.json")
 SEND = "/home/astock/.dsh/profiles/headless/node_modules/.bin/dsh-wechat-send"
+
+
+def is_trading_day(now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        return now.strftime("%Y-%m-%d") not in {str(h) for h in (cfg.get("holidays") or [])}
+    except Exception:
+        return True
 
 
 def fmt(v, d=2):
@@ -19,6 +31,8 @@ def fmt(v, d=2):
 
 
 def main():
+    if not is_trading_day():
+        return 0
     if not LIVE.exists():
         return 0
     d = json.loads(LIVE.read_text(encoding="utf-8"))

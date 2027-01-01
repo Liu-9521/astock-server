@@ -10,6 +10,7 @@ crontab：交易时段每 30 分钟抓一次。
 """
 import sqlite3
 import sys
+import datetime
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
@@ -68,6 +69,10 @@ def upsert(con, symbol, period, bars):
 
 
 def main():
+    today = datetime.date.today()
+    if today.weekday() >= 5 or today.isoformat() in fs.HOLIDAYS:
+        print(f"{today.isoformat()} 非交易日，跳过期货 K 线采集")
+        return
     ensure_products()
     con = sqlite3.connect(DB, timeout=15)
     init_db(con)

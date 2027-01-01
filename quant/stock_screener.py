@@ -33,6 +33,18 @@ DB = BASE / "screener.db"
 OUT = BASE / "screener_result.json"
 LOG = BASE / "screener.log"
 HIST = BASE / "screener_history.json"
+CONFIG = Path("/opt/astock/config.json")
+
+
+def is_trading_day(now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        return now.strftime("%Y-%m-%d") not in {str(h) for h in (cfg.get("holidays") or [])}
+    except Exception:
+        return True
 
 H = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -400,6 +412,9 @@ def save_hist(hist: dict, today: str, codes: list) -> None:
 # ────────────────────────── 主流程 ──────────────────────────
 
 def main():
+    if not is_trading_day():
+        print("非交易日，跳过选股扫描")
+        return
     args = sys.argv[1:]
     full = "--full" in args
     no_meta = "--no-meta" in args

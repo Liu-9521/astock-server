@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 import threading
@@ -30,6 +31,7 @@ BASE = Path(__file__).resolve().parent
 STOCK_DB = Path("/home/astock/.dsh/dsh_wechat/quant/screener.db")
 KLINE_DB = Path("/home/astock/.dsh/dsh_wechat/futures/kline.db")
 LOG = BASE / "stock_kline60_collector.log"
+CONFIG = Path("/opt/astock/config.json")
 
 URL = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
        "CN_MarketData.getKLineData")
@@ -40,6 +42,17 @@ HEADERS = {
 }
 WORKERS = 8
 _log_lock = threading.Lock()
+
+
+def is_trading_day(now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        return now.strftime("%Y-%m-%d") not in {str(h) for h in (cfg.get("holidays") or [])}
+    except Exception:
+        return True
 
 
 def log(msg: str) -> None:
@@ -161,6 +174,9 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 只（测试用）")
     ap.add_argument("--workers", type=int, default=WORKERS)
     args = ap.parse_args()
+    if not is_trading_day():
+        log("非交易日，跳过 60 分钟 K 线采集")
+        return 0
 
     t0 = time.time()
     log(f"===== 全市场 60 分钟 K 线采集开始（full={args.full}, limit={args.limit}, workers={args.workers}）=====")

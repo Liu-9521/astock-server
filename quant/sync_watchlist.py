@@ -35,7 +35,21 @@ def to_sym(code: str) -> str:
     return "sz" + code
 
 
+def is_trading_day(now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        return now.strftime("%Y-%m-%d") not in {str(h) for h in (cfg.get("holidays") or [])}
+    except Exception:
+        return True
+
+
 def main() -> None:
+    if not is_trading_day():
+        print("非交易日，跳过选股池同步")
+        return
     if not RESULT.exists():
         print("没有选股结果，跳过")
         return

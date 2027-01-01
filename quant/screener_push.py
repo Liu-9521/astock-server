@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -15,6 +16,18 @@ WECOM = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<WECOM_YOUR_KEY>"
 SEND = "/home/astock/.dsh/profiles/headless/node_modules/.bin/dsh-wechat-send"
 URL = "http://192.168.0.104:8083/"
 TOP_N = 6
+CONFIG = Path("/opt/astock/config.json")
+
+
+def is_trading_day(now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        return now.strftime("%Y-%m-%d") not in {str(h) for h in (cfg.get("holidays") or [])}
+    except Exception:
+        return True
 
 
 def grade_of(s):
@@ -84,6 +97,9 @@ def push(md, plain):
 
 
 if __name__ == "__main__":
+    if not is_trading_day():
+        print("非交易日，跳过选股推送")
+        raise SystemExit(0)
     r = build()
     if r:
         push(*r)

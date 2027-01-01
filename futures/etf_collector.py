@@ -16,6 +16,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 DB = BASE / "kline.db"
 LOG = BASE / "etf_collector.log"
+CONFIG = Path("/opt/astock/config.json")
 
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
 LIST_URL = ("https://push2.eastmoney.com/api/qt/clist/get?pn={pn}&pz=100&po=1&np=1"
@@ -30,6 +31,17 @@ def log(msg):
     print(line)
     with LOG.open("a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+def is_trading_day(now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        return now.strftime("%Y-%m-%d") not in {str(h) for h in (cfg.get("holidays") or [])}
+    except Exception:
+        return True
 
 
 def etf_list():
@@ -109,6 +121,9 @@ def bars(sym):
 
 
 def main():
+    if not is_trading_day():
+        log("非交易日，跳过 ETF 日线采集")
+        return 0
     t0 = time.time()
     log("===== ETF 日线采集开始 =====")
     pool = etf_list()

@@ -1029,7 +1029,7 @@ def tick(force: bool = False) -> dict:
             d["equity"].append({"t": now.strftime("%m-%d %H:%M"), "v": round(eq, 2)})
             d["equity"] = d["equity"][-3000:]
         # 收盘后记录当日收盘权益，供第二天算「当日盈亏」用
-        if now.hour >= 15:
+        if trading_day(now) and now.hour >= 15:
             dc = d.get("day_close") or {}
             dc[now.strftime("%Y-%m-%d")] = round(eq, 2)
             d["day_close"] = dc
