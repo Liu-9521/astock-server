@@ -490,6 +490,36 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(fp.read_bytes(), "text/html; charset=utf-8")
                 else:
                     self._json({"error": "db.html not built"}, 404)
+            elif u.path == "/futures-info":
+                fp = WEB_DIR / "futures_info.html"
+                if fp.exists():
+                    self._send(fp.read_bytes(), "text/html; charset=utf-8")
+                else:
+                    self._json({"error": "futures_info.html not built"}, 404)
+            elif u.path == "/api/futures-info":
+                try:
+                    fdir = BASE / "futures_info"
+                    day = (q.get("date") or [""])[0].strip()
+                    if day:
+                        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                            self._json({"error": "bad date"}, 400)
+                            return
+                        fp = fdir / "daily" / f"{day}.json"
+                    else:
+                        fp = fdir / "latest.json"
+                    if not fp.exists():
+                        self._json({"error": "not found", "date": day}, 404)
+                        return
+                    self._json(json.loads(fp.read_text(encoding="utf-8")))
+                except Exception as e:
+                    self._json({"error": str(e)}, 500)
+            elif u.path == "/api/futures-info/dates":
+                try:
+                    ddir = BASE / "futures_info" / "daily"
+                    dates = sorted((p.stem for p in ddir.glob("*.json")), reverse=True) if ddir.exists() else []
+                    self._json({"dates": dates})
+                except Exception as e:
+                    self._json({"error": str(e)}, 500)
             elif u.path == "/api/db/tables":
                 try:
                     self._json(self.api_db_tables((q.get("db") or ["astock"])[0]))

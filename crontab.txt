@@ -14,7 +14,7 @@
 30 * * * * /opt/astock/venv/bin/python /opt/astock/qbit_stale.py >> /opt/astock/qbit_stale.log 2>&1
 */30 8-23 * * * /usr/bin/python3 /home/astock/.dsh/dsh_wechat/gold_trend.py >/dev/null 2>&1
 0 3 * * 0 /usr/bin/python3 /home/astock/.dsh/dsh_wechat/mem_crypt.py rotate >/dev/null 2>&1
-0 9,12,15,21 * * 1-5 cd /home/astock/.dsh/dsh_wechat && /home/astock/.dsh/dsh_wechat/.venv_img/bin/python gold_spot.py >/dev/null 2>&1
+# disabled 2027-01-02 (user request): 0 9,12,15,21 * * 1-5 cd /home/astock/.dsh/dsh_wechat && /home/astock/.dsh/dsh_wechat/.venv_img/bin/python gold_spot.py >/dev/null 2>&1
 */10 * * * * /opt/astock/venv/bin/python /opt/astock/gold_push.py --retry-pending >> /opt/astock/gold_push.log 2>&1
 10 3 * * * /bin/bash /home/astock/.dsh/dsh_wechat/backup_extra.sh >> /home/astock/.dsh/dsh_wechat/backup_extra.log 2>&1
 20 3 * * * /bin/bash /home/astock/.dsh/dsh_wechat/git_sync.sh >> /home/astock/.dsh/dsh_wechat/git_sync.log 2>&1
@@ -27,3 +27,4 @@
 40 15 * * 1-5 cd /home/astock/.dsh/dsh_wechat/quant && /opt/astock/venv/bin/python stock_screener.py >> screener_run.log 2>&1 && /opt/astock/venv/bin/python sync_watchlist.py >> screener_sync.log 2>&1 && /opt/astock/venv/bin/python screener_push.py >> screener_push.log 2>&1
 10 15 * * 1-5 /opt/astock/venv/bin/python /home/astock/.dsh/dsh_wechat/futures/stock_kline60_collector.py >> /home/astock/.dsh/dsh_wechat/futures/stock_kline60_cron.log 2>&1
 0 16 * * 1-5 cd /home/astock/.dsh/dsh_wechat/quant && /opt/astock/venv/bin/python sync_limitup_pool.py >> limitup_pool.log 2>&1
+0 8,20 * * * /opt/astock/venv/bin/python /opt/astock/futures_info.py >> /opt/astock/futures_info_cron.log 2>&1
